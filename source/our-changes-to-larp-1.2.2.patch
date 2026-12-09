@@ -1,0 +1,2728 @@
+diff -ruN --strip-trailing-cr -x target -x '*.orig' -x '*.rej' /c/dev/bench/pristine/larp-1.2.2/apps/larp/src/run.rs larp-1.2.2/apps/larp/src/run.rs
+--- /c/dev/bench/pristine/larp-1.2.2/apps/larp/src/run.rs	2026-12-09 16:09:34.958965400 +0300
++++ larp-1.2.2/apps/larp/src/run.rs	2026-12-08 19:40:54.408125300 +0300
+@@ -223,6 +223,12 @@
+     larp_hle::runtime::use_console_timers();
+     // Every thread's stack when the title stops for good (the stall observer).
+     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
++    // The built-in sampling profiler (LARP_SAMPLE), any build.
++    larp_loader::sample_on_env();
++    // The frame lane: the frame's threads ahead of its workers (LARP_BOOST=lane or solo).
++    larp_loader::boost_on_env(larp_hle::modules::d3d12x::presenter, larp_hle::modules::d3d12x::frame_threads);
++    // Unattended benches: the run ends itself after LARP_EXIT_AFTER seconds.
++    exit_after_on_env();
+     #[cfg(feature = "diagnostics")]
+     diagnostics();
+     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
+@@ -810,3 +816,19 @@
+         eprintln!("LARP_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}");
+     }
+ }
++
++/// `LARP_EXIT_AFTER=<seconds>`: ends the process that many seconds after
++/// the start, for unattended benches (nobody there to close the window).
++fn exit_after_on_env() {
++    let Some(secs) = std::env::var("LARP_EXIT_AFTER").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|s| *s > 0)
++    else {
++        return;
++    };
++    tracing::info!(secs, "bench: the run ends itself after this many seconds (LARP_EXIT_AFTER)");
++    let _ = std::thread::Builder::new().name("larp-exit-after".into()).spawn(move || {
++        std::thread::sleep(std::time::Duration::from_secs(secs));
++        tracing::info!(secs, "bench: ending the run (LARP_EXIT_AFTER)");
++        std::thread::sleep(std::time::Duration::from_millis(200));
++        std::process::exit(0);
++    });
++}
+diff -ruN --strip-trailing-cr -x target -x '*.orig' -x '*.rej' /c/dev/bench/pristine/larp-1.2.2/crates/larp-gpu/src/descriptor.rs larp-1.2.2/crates/larp-gpu/src/descriptor.rs
+--- /c/dev/bench/pristine/larp-1.2.2/crates/larp-gpu/src/descriptor.rs	2026-12-09 16:09:35.007652300 +0300
++++ larp-1.2.2/crates/larp-gpu/src/descriptor.rs	2026-12-08 16:35:35.295078600 +0300
+@@ -1200,7 +1200,10 @@
+ /// stores it reads the record before or after, never a mix.
+ #[repr(align(128))]
+ struct Stripe(std::sync::atomic::AtomicU64);
+-const STRIPES: usize = 64;
++const STRIPES: usize = 4096;
++/// Stripes used before `LARP_WIDE_STRIPES` (a record's stripe was shared
++/// with one 64th of every write: readers retried on others' writes).
++const STRIPES_NARROW: usize = 64;
+ static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
+ /// A stripe's word: the writes under way below this, the writes done in
+ /// units of it.
+@@ -1208,7 +1211,8 @@
+ 
+ /// The stripe of the record at `handle`: by its 32-byte slot.
+ fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
+-    &STRIPE[(handle >> 5) as usize % STRIPES].0
++    let n = if crate::perf_flags::wide_stripes() { STRIPES } else { STRIPES_NARROW };
++    &STRIPE[(handle >> 5) as usize % n].0
+ }
+ 
+ /// A write of the record at a handle under way ([`writing`]).
+@@ -1245,6 +1249,7 @@
+     use std::sync::atomic::{Ordering, fence};
+     let stripe = stripe(handle);
+     let mut spins_left = 32u32;
++    let mut yields_left = 16u32;
+     #[cfg(feature = "diagnostics")]
+     let mut again = false;
+     loop {
+@@ -1270,6 +1275,12 @@
+         if spins_left > 0 {
+             spins_left -= 1;
+             spin_loop();
++        } else if yields_left > 0 && crate::perf_flags::wide_stripes() {
++            // Another thread's turn on this processor before a whole
++            // millisecond's sleep.
++            yields_left -= 1;
++            #[cfg(not(test))]
++            std::thread::yield_now();
+         } else {
+             sleep(std::time::Duration::from_millis(1));
+         }
+diff -ruN --strip-trailing-cr -x target -x '*.orig' -x '*.rej' /c/dev/bench/pristine/larp-1.2.2/crates/larp-gpu/src/draw.rs larp-1.2.2/crates/larp-gpu/src/draw.rs
+--- /c/dev/bench/pristine/larp-1.2.2/crates/larp-gpu/src/draw.rs	2026-12-09 16:09:35.023294400 +0300
++++ larp-1.2.2/crates/larp-gpu/src/draw.rs	2026-12-08 11:55:09.180303500 +0300
+@@ -454,6 +454,10 @@
+     /// What stands in a list's place while [`State::stand`] has it: a list
+     /// is taken out and put back by its pointer, at every bind of a table.
+     lent: Option<Box<Built>>,
++    /// [`State::stage_lists`]' list of a table's entries named by their
++    /// bytes' place, kept between binds so that a bind does not allocate
++    /// one (empty between uses).
++    viewed_scratch: Vec<(u32, ResourceType)>,
+     /// Single dynamic slots the list took and has not used yet, and the
+     /// title heap they are of.
+     singles: (usize, Vec<u32>),
+@@ -2106,6 +2110,7 @@
+             persistent,
+             built_pool,
+             lent,
++            viewed_scratch,
+             singles,
+             list_views,
+             tables_gone,
+@@ -2174,6 +2179,7 @@
+         if let Some(b) = lent.as_mut() {
+             b.reuse();
+         }
++        viewed_scratch.clear();
+         singles.0 = 0;
+         singles.1.reuse();
+         list_views.reuse();
+@@ -5087,20 +5093,32 @@
+             } else {
+                 half_twins(heap, &self.live, table, &table_plan.half_dwords)
+             };
++            // (Into a list kept between binds: no allocation per bind.)
++            let mut viewed = std::mem::take(&mut self.viewed_scratch);
++            viewed.clear();
+             let built = self.built_ref(compute, at);
+             let len = built.words.len();
+             // The entries named by their bytes' place that the stage reads
+             // and whose word its program takes as a slot alone
+             // (`slot_views`): each with the class the layout names it as.
+-            let viewed: Vec<(u32, ResourceType)> = built
+-                .bytes
+-                .iter()
+-                .filter(|&&k| {
+-                    let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+-                    (table_plan.every_slot || slot) && reads.has(u32::from(k))
+-                })
+-                .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
+-                .collect();
++            if !built.bytes.is_empty() {
++                viewed.extend(
++                    built
++                        .bytes
++                        .iter()
++                        .filter(|&&k| {
++                            let slot =
++                                table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
++                            (table_plan.every_slot || slot) && reads.has(u32::from(k))
++                        })
++                        .filter_map(|&k| {
++                            Some((
++                                u32::from(k),
++                                entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?),
++                            ))
++                        }),
++                );
++            }
+             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
+             } else {
+@@ -5139,7 +5157,7 @@
+                 if table_plan.every_slot {
+                     crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
+                 }
+-                for (k, kind) in viewed {
++                for &(k, kind) in &viewed {
+                     let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
+                     if let Some(w) = words.get_mut(start + k as usize) {
+                         *w = word;
+@@ -5147,6 +5165,7 @@
+                 }
+                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
+             }
++            self.viewed_scratch = viewed;
+             // Diagnostics: the constant views in the heap view this stage
+             // reads past their size (`crate::constcheck::read_past`).
+             #[cfg(feature = "diagnostics")]
+diff -ruN --strip-trailing-cr -x target -x '*.orig' -x '*.rej' /c/dev/bench/pristine/larp-1.2.2/crates/larp-gpu/src/framewaits.rs larp-1.2.2/crates/larp-gpu/src/framewaits.rs
+--- /c/dev/bench/pristine/larp-1.2.2/crates/larp-gpu/src/framewaits.rs	2026-12-09 16:09:35.023294400 +0300
++++ larp-1.2.2/crates/larp-gpu/src/framewaits.rs	2026-12-08 14:23:10.909519800 +0300
+@@ -116,12 +116,41 @@
+     static INSIDE: Cell<bool> = const { Cell::new(false) };
+ }
+ 
++/// The system ids of the title's threads that last made the frame's calls:
++/// a poll of the frame's origin event, a blocking wait for a frame event, a
++/// present, an `ExecuteCommandLists` (0: none yet).
++static FRAME_THREADS: [std::sync::atomic::AtomicU32; 4] = [const { std::sync::atomic::AtomicU32::new(0) }; 4];
++
++/// The title's threads of the frame's chain, by role: the one that polls
++/// the frame's origin event, the one that waits for a frame event, the one
++/// that presents, the one that last sent lists (0: none yet). For
++/// `larp-loader`'s frame lane.
++pub fn frame_threads() -> [u32; 4] {
++    FRAME_THREADS.each_ref().map(|t| t.load(Relaxed))
++}
++
+ /// A call being timed ([`call`]).
+ pub(crate) struct Timed(Option<(Call, Instant)>);
+ 
+ /// The title made the call `what` on this thread: timed until what this
+ /// returns is dropped.
+ pub(crate) fn call(what: Call) -> Timed {
++    // The thread of each role in the frame's chain (`frame_threads`), in
++    // every run.
++    let role = match what {
++        Call::EventPoll => Some(0),
++        Call::EventWait => Some(1),
++        Call::Present => Some(2),
++        Call::Execute => Some(3),
++        _ => None,
++    };
++    if let Some(role) = role {
++        // SAFETY: a plain query.
++        let id = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
++        if FRAME_THREADS[role].load(Relaxed) != id {
++            FRAME_THREADS[role].store(id, Relaxed);
++        }
++    }
+     if !crate::cardzones::times() || INSIDE.replace(true) {
+         return Timed(None);
+     }
+diff -ruN --strip-trailing-cr -x target -x '*.orig' -x '*.rej' /c/dev/bench/pristine/larp-1.2.2/crates/larp-gpu/src/freeunits.rs larp-1.2.2/crates/larp-gpu/src/freeunits.rs
+--- /c/dev/bench/pristine/larp-1.2.2/crates/larp-gpu/src/freeunits.rs	1970-01-01 03:00:00.000000000 +0300
++++ larp-1.2.2/crates/larp-gpu/src/freeunits.rs	2026-12-08 13:46:04.112956100 +0300
+@@ -0,0 +1,218 @@
++//! A large pieces buffer's free units (`crate::pieces`): runs of free units
++//! by their first unit, taken first fit, joined with their neighbours when
++//! given back.
++//!
++//! The runs were one map by first unit, and a taking walked it from the
++//! start to the first run long enough: while the title streams, a buffer's
++//! free space is thousands of short runs, and the walk ran on the thread
++//! that makes the title's buffer objects, the one that drives its frames
++//! (`pieces::make` at 22 to 49 ms a second of it while driving, the
++//! sampler). Here each run is also filed under its length's power of two,
++//! by first unit. A run of a higher class than the asked length's is long
++//! enough, so the first of those is the lowest of each class's first; only
++//! the asked length's own class is walked, and only below that. The answer
++//! is the same run first fit gives: the lowest one long enough.
++
++use std::collections::{BTreeMap, BTreeSet};
++
++/// Classes: a run of `len` units is in class `floor(log2(len))`.
++const CLASSES: usize = 32;
++
++fn class(len: u32) -> usize {
++    (u32::BITS - 1 - len.leading_zeros()) as usize
++}
++
++pub(crate) struct FreeUnits {
++    /// First unit → units, the runs apart (none touches another).
++    by_first: BTreeMap<u32, u32>,
++    /// By class, the runs' first units.
++    by_class: Vec<BTreeSet<u32>>,
++}
++
++impl FreeUnits {
++    /// `units` units, all free.
++    pub(crate) fn new(units: u32) -> Self {
++        let mut free = FreeUnits { by_first: BTreeMap::new(), by_class: vec![BTreeSet::new(); CLASSES] };
++        free.insert(0, units);
++        free
++    }
++
++    fn insert(&mut self, first: u32, len: u32) {
++        if len == 0 {
++            return;
++        }
++        self.by_first.insert(first, len);
++        self.by_class[class(len)].insert(first);
++    }
++
++    fn remove(&mut self, first: u32, len: u32) {
++        self.by_first.remove(&first);
++        if len != 0 {
++            self.by_class[class(len)].remove(&first);
++        }
++    }
++
++    /// `n` units from the lowest run that has them: its first unit. The
++    /// second value is how many runs were looked at (for the counts).
++    pub(crate) fn take(&mut self, n: u32) -> Option<(u32, u32)> {
++        if n == 0 {
++            return self.by_first.keys().next().map(|&f| (f, 1));
++        }
++        let c = class(n);
++        let mut looked = 0;
++        // Every run of a higher class is long enough: the lowest of them.
++        let mut best: Option<u32> = None;
++        for set in &self.by_class[c + 1..] {
++            if let Some(&f) = set.first() {
++                looked += 1;
++                best = Some(best.map_or(f, |b| b.min(f)));
++            }
++        }
++        // Runs of `n`'s own class may be shorter: the lowest long enough,
++        // below the best so far.
++        for &f in &self.by_class[c] {
++            if best.is_some_and(|b| f >= b) {
++                break;
++            }
++            looked += 1;
++            if self.by_first.get(&f).is_some_and(|&len| len >= n) {
++                best = Some(f);
++                break;
++            }
++        }
++        let first = best?;
++        let len = *self.by_first.get(&first)?;
++        self.remove(first, len);
++        if len > n {
++            self.insert(first + n, len - n);
++        }
++        Some((first, looked))
++    }
++
++    /// [`FreeUnits::take`] by the walk it replaces, from the lowest run up
++    /// (`LARP_FAST_FREE_UNITS=0`, to compare): the same answer.
++    pub(crate) fn take_walk(&mut self, n: u32) -> Option<(u32, u32)> {
++        let mut looked = 0;
++        let (&first, &len) = self.by_first.iter().find(|&(_, &len)| {
++            looked += 1;
++            len >= n
++        })?;
++        self.remove(first, len);
++        if len > n {
++            self.insert(first + n, len - n);
++        }
++        Some((first, looked))
++    }
++
++    /// Units `[first, first + n)` free again, joined with their neighbours.
++    pub(crate) fn give(&mut self, mut first: u32, mut n: u32) {
++        if n == 0 {
++            return;
++        }
++        if let Some((&a, &len)) = self.by_first.range(..first).next_back()
++            && a + len == first
++        {
++            self.remove(a, len);
++            first = a;
++            n += len;
++        }
++        if let Some(&len) = self.by_first.get(&(first + n)) {
++            self.remove(first + n, len);
++            n += len;
++        }
++        self.insert(first, n);
++    }
++
++    /// The runs, for the counts.
++    pub(crate) fn runs(&self) -> usize {
++        self.by_first.len()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::FreeUnits;
++    use std::collections::BTreeMap;
++
++    /// The walk it replaces (`pieces.rs` as of v1.2.2).
++    fn take_ref(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
++        let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
++        free.remove(&first);
++        if len > n {
++            free.insert(first + n, len - n);
++        }
++        Some(first)
++    }
++
++    fn give_ref(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
++        if let Some((&a, &len)) = free.range(..first).next_back()
++            && a + len == first
++        {
++            free.remove(&a);
++            first = a;
++            n += len;
++        }
++        if let Some(&len) = free.get(&(first + n)) {
++            free.remove(&(first + n));
++            n += len;
++        }
++        free.insert(first, n);
++    }
++
++    /// A small deterministic generator (xorshift).
++    struct Rng(u64);
++    impl Rng {
++        fn next(&mut self) -> u64 {
++            self.0 ^= self.0 << 13;
++            self.0 ^= self.0 >> 7;
++            self.0 ^= self.0 << 17;
++            self.0
++        }
++    }
++
++    #[test]
++    fn same_answers_as_the_walk() {
++        for seed in 1..=40u64 {
++            let units = 1 << 20;
++            let mut rng = Rng(seed * 0x9e37_79b9_7f4a_7c15);
++            let mut ours = FreeUnits::new(units);
++            let mut reference = BTreeMap::from([(0u32, units)]);
++            let mut live: Vec<(u32, u32)> = Vec::new();
++            for _ in 0..20_000 {
++                let r = rng.next();
++                if live.is_empty() || r % 100 < 55 {
++                    // Mostly small pieces, now and then a large one.
++                    let n = match r % 7 {
++                        0 => 1 + (rng.next() % 4096) as u32,
++                        1 | 2 => 1 + (rng.next() % 256) as u32,
++                        _ => 1 + (rng.next() % 32) as u32,
++                    };
++                    let a = ours.take(n).map(|(f, _)| f);
++                    let b = take_ref(&mut reference, n);
++                    assert_eq!(a, b, "seed {seed}: take {n}");
++                    if let Some(f) = a {
++                        live.push((f, n));
++                    }
++                } else {
++                    let i = (rng.next() % live.len() as u64) as usize;
++                    let (f, n) = live.swap_remove(i);
++                    ours.give(f, n);
++                    give_ref(&mut reference, f, n);
++                }
++                assert_eq!(ours.runs(), reference.len(), "seed {seed}: runs");
++            }
++            assert_eq!(ours.by_first, reference, "seed {seed}: the runs");
++        }
++    }
++
++    #[test]
++    fn full_and_empty() {
++        let mut f = FreeUnits::new(8);
++        assert_eq!(f.take(9), None);
++        assert_eq!(f.take(8).map(|t| t.0), Some(0));
++        assert_eq!(f.take(1), None);
++        f.give(0, 8);
++        assert_eq!(f.take(3).map(|t| t.0), Some(0));
++        assert_eq!(f.take(5).map(|t| t.0), Some(3));
++    }
++}
+diff -ruN --strip-trailing-cr -x target -x '*.orig' -x '*.rej' /c/dev/bench/pristine/larp-1.2.2/crates/larp-gpu/src/heapfeed.rs larp-1.2.2/crates/larp-gpu/src/heapfeed.rs
+--- /c/dev/bench/pristine/larp-1.2.2/crates/larp-gpu/src/heapfeed.rs	2026-12-09 16:09:35.039047300 +0300
++++ larp-1.2.2/crates/larp-gpu/src/heapfeed.rs	2026-12-08 16:32:45.207665500 +0300
+@@ -215,6 +215,10 @@
+ struct Feed {
+     heap: Option<Heap>,
+     queued: Vec<Queued>,
++    /// Sends since the start ([`send`], [`take_for_send`]): the copies
++    /// queued since the last are of this one, whose bytes are taken outside
++    /// the lock counted in `TAKING[generation % 2]` ([`Pending`]).
++    generation: u64,
+     staging: Staging,
+     /// The ranges the card alone writes, `[from, to)`, sorted and apart
+     /// ([`cards_own`]).
+@@ -235,6 +239,7 @@
+ static FEED: Mutex<Feed> = Mutex::new(Feed {
+     heap: None,
+     queued: Vec::new(),
++    generation: 0,
+     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+     cards_own: Vec::new(),
+     #[cfg(feature = "diagnostics")]
+@@ -263,6 +268,55 @@
+     *ON.get_or_init(|| std::env::var_os("LARP_HEAP_CHECK").is_some_and(|v| v == "1"))
+ }
+ 
++/// Copies queued and their bytes not yet taken, by the parity of their
++/// feed's generation ([`Pending`]).
++static TAKING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++
++/// Since the last line: bytes' takings made outside the lock, and the
++/// microseconds sends waited for takings still going ([`wait_taken`]).
++static OUTSIDE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
++
++/// A copy queued whose bytes are taken after the feed's lock is let go
++/// (`LARP_FEED_UNLOCKED`): its upload memory is cut and the copy queued in
++/// the lock's order, the bytes read with the lock let go, so announcements
++/// on several threads copy at once. A send waits for the copies of its
++/// generation ([`wait_taken`]) before it sends them. A copy queued later
++/// for the same bytes reads them no earlier than one queued before it, so
++/// the last copy queued for a byte holds what the title wrote last.
++struct Pending {
++    src: usize,
++    data: *mut u8,
++    len: usize,
++    parity: usize,
++}
++
++impl Pending {
++    fn take(self) {
++        take(self.src, self.data, self.len);
++        OUTSIDE[0].fetch_add(1, Ordering::Relaxed);
++        TAKING[self.parity].fetch_sub(1, Ordering::Release);
++    }
++}
++
++/// Waits for the takings of generation `parity`'s copies (those a send
++/// just took from the feed) to end.
++fn wait_taken(parity: usize) {
++    if TAKING[parity].load(Ordering::Acquire) == 0 {
++        return;
++    }
++    let began = std::time::Instant::now();
++    let mut spins = 0u32;
++    while TAKING[parity].load(Ordering::Acquire) != 0 {
++        if spins < 64 {
++            std::hint::spin_loop();
++            spins += 1;
++        } else {
++            std::thread::yield_now();
++        }
++    }
++    OUTSIDE[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
++}
++
+ fn feed() -> std::sync::MutexGuard<'static, Feed> {
+     FEED.lock().unwrap_or_else(|e| e.into_inner())
+ }
+@@ -335,9 +389,27 @@
+     /// first; what of it is not used stays there for the caller to drop
+     /// with the lock let go. `Err`: the range needs upload memory not yet
+     /// made, and nothing was taken or queued.
+-    fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
++    fn queue(
++        &mut self,
++        start: usize,
++        from: usize,
++        to: usize,
++        made: &mut Option<Made>,
++        later: Option<&mut Vec<Pending>>,
++    ) -> Result<(), Want> {
+         let len = (to - from) as u64;
+         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
++        // Taken outside the lock: queued now, read once it is let go.
++        #[cfg(feature = "diagnostics")]
++        let later = later.filter(|_| self.model.is_none());
++        if let Some(later) = later {
++            let parity = (self.generation % 2) as usize;
++            TAKING[parity].fetch_add(1, Ordering::Relaxed);
++            later.push(Pending { src: from, data, len: to - from, parity });
++            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
++            QUEUED.store(true, Ordering::Release);
++            return Ok(());
++        }
+         // With the check: taken into the model, and from there into the
+         // upload memory (write-combined: not read back).
+         #[cfg(feature = "diagnostics")]
+@@ -388,7 +460,7 @@
+         if check_on() {
+             feed.model = Some(vec![0; end - start]);
+         }
+-        if let Err(want) = feed.queue(start, start, end, &mut made) {
++        if let Err(want) = feed.queue(start, start, end, &mut made, None) {
+             #[cfg(feature = "diagnostics")]
+             {
+                 feed.model = None;
+@@ -507,6 +579,8 @@
+     let mut made: Option<Made> = None;
+     // Whether this announcement is counted among those refused in part.
+     let mut refused = false;
++    let unlocked = crate::perf_flags::feed_unlocked();
++    let mut later: Vec<Pending> = Vec::new();
+     loop {
+         let mut feed = feed();
+         let held = std::time::Instant::now();
+@@ -524,7 +598,7 @@
+             let pieces = outside(from, to, &feed.cards_own);
+             let mut kept = 0;
+             for (a, b) in pieces {
+-                match feed.queue(start, a, b, &mut made) {
++                match feed.queue(start, a, b, &mut made, unlocked.then_some(&mut later)) {
+                     Ok(()) => {
+                         kept += b - a;
+                         count(2 * event as usize, 1);
+@@ -553,6 +627,10 @@
+         }
+         drop(feed);
+         count(HELD_US, held.elapsed().as_micros() as u64);
++        // The bytes of the copies queued just now, with the lock let go.
++        for pending in later.drain(..) {
++            pending.take();
++        }
+         // Made for a range that came out otherwise: dropped unlocked.
+         drop(made.take());
+         let Some((want, a)) = wanted else { return };
+@@ -1485,9 +1563,19 @@
+ /// `copy_line`.)
+ pub(crate) fn line(frames: f64) {
+     let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
++    let outside = OUTSIDE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+     if !made() {
+         return;
+     }
++    if crate::cardzones::times() {
++        tracing::info!(
++            "the fed graphics heap's lock per frame: held by announcements {:.0} microseconds; bytes taken outside it {:.1} \
++             times (LARP_FEED_UNLOCKED); sends waited {:.0} microseconds for takings still going",
++            c[HELD_US] as f64 / frames,
++            outside[0] as f64 / frames,
++            outside[1] as f64 / frames
++        );
++    }
+     let n = |v: u64| v as f64 / frames;
+     let mb = |v: u64| v as f64 / 1e6 / frames;
+     let e = |event: Event| (n(c[2 * event as usize]), mb(c[2 * event as usize + 1]));
+@@ -1615,16 +1703,19 @@
+ /// Drains queued fed-heap copies for submission `number` so `Host::submit`
+ /// can batch them with disjoint `small_send` copies in one `copy_send` call.
+ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+-    let (queued, buffer) = {
++    let (queued, buffer, parity) = {
+         let mut feed = feed();
+         QUEUED.store(false, Ordering::Release);
+         let queued = std::mem::take(&mut feed.queued);
+         for q in &queued {
+             feed.staging.taken(q.arena, number);
+         }
++        let parity = (feed.generation % 2) as usize;
++        feed.generation += 1;
+         let heap = feed.heap.as_ref()?;
+-        (queued, heap.shadow.buffer.clone())
++        (queued, heap.shadow.buffer.clone(), parity)
+     };
++    wait_taken(parity);
+     if queued.is_empty() {
+         return None;
+     }
+@@ -1639,16 +1730,19 @@
+ /// pieces taken by `number`. The submission's queue goes behind them where
+ /// its lists are sent (`Host::behind_copies`).
+ pub(crate) fn send(host: &crate::host::Host, number: u64) {
+-    let (queued, buffer) = {
++    let (queued, buffer, parity) = {
+         let mut feed = feed();
+         QUEUED.store(false, Ordering::Release);
+         let queued = std::mem::take(&mut feed.queued);
+         for q in &queued {
+             feed.staging.taken(q.arena, number);
+         }
++        let parity = (feed.generation % 2) as usize;
++        feed.generation += 1;
+         let Some(heap) = &feed.heap else { return };
+-        (queued, heap.shadow.buffer.clone())
++        (queued, heap.shadow.buffer.clone(), parity)
+     };
++    wait_taken(parity);
+     if queued.is_empty() {
+         return;
+     }
+diff -ruN --strip-trailing-cr -x target -x '*.orig' -x '*.rej' /c/dev/bench/pristine/larp-1.2.2/crates/larp-gpu/src/host.rs larp-1.2.2/crates/larp-gpu/src/host.rs
+--- /c/dev/bench/pristine/larp-1.2.2/crates/larp-gpu/src/host.rs	2026-12-09 16:09:35.039047300 +0300
++++ larp-1.2.2/crates/larp-gpu/src/host.rs	2026-12-08 12:38:11.664504300 +0300
+@@ -185,6 +185,145 @@
+     COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list));
+ }
+ 
++/// Whether the copy queue's lists take enhanced barriers
++/// (`ID3D12GraphicsCommandList7`): 0 not known yet, 1 yes, 2 no. Learnt at
++/// the one-thread path's first send of several runs.
++static COPY_LIST7: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
++
++/// Helper threads that record copies beside the submitting thread
++/// ([`Host::copy_send_parallel`]).
++const COPY_HELPERS: usize = 3;
++/// Copies in a send (merged) from which they are recorded on several threads.
++const PAR_COPIES_AT: usize = 768;
++/// Copies of a run a part holds at least.
++const PAR_COPIES_PART: usize = 256;
++
++/// Sends recorded on several threads, and the lists they made (for the counts).
++static PAR_COPIES_SENT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
++
++/// `LARP_PAR_COPIES` (on unless `0` or `off`): [`Host::copy_send_parallel`].
++fn par_copies_on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    crate::perf_flags::env_bool(&ON, "LARP_PAR_COPIES", "copy-queue lists recorded on several threads")
++}
++
++/// One merged copy of [`Host::copy_send_parallel`].
++struct CopyOp<'a> {
++    class: usize,
++    to: &'a ID3D12Resource,
++    from: &'a ID3D12Resource,
++    at: u64,
++    offset: u64,
++    len: u64,
++}
++
++/// A recorded part's list, handed from the thread that recorded it to the
++/// submitting thread.
++struct SendSmall(Small);
++// SAFETY: a closed command list and its allocator's lease; D3D12 lists may
++// be used from any thread, one at a time, and only the submitting thread
++// touches it from here on.
++unsafe impl Send for SendSmall {}
++
++/// One send's work for [`par_copies_run`]: the merged copies, the parts
++/// (whether a barrier begins it, its range of `ops`), the next part to take,
++/// and what each part made.
++struct ParCopies<'a> {
++    ops: &'a [CopyOp<'a>],
++    segs: &'a [(bool, usize, usize)],
++    next: std::sync::atomic::AtomicUsize,
++    out: Mutex<Vec<Option<SendSmall>>>,
++    counts: [std::sync::atomic::AtomicU64; 2 * COPY_CLASSES],
++    failed: std::sync::atomic::AtomicBool,
++}
++
++impl ParCopies<'_> {
++    /// Takes parts until none is left, recording each on this thread.
++    fn work(&self) {
++        let Some(host) = host() else {
++            self.failed.store(true, Ordering::Relaxed);
++            return;
++        };
++        loop {
++            let i = self.next.fetch_add(1, Ordering::Relaxed);
++            let Some(&(barrier, a, b)) = self.segs.get(i) else {
++                return;
++            };
++            match host.record_copies(barrier, &self.ops[a..b], &self.counts) {
++                Some(small) => self.out.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(SendSmall(small)),
++                None => self.failed.store(true, Ordering::Relaxed),
++            }
++        }
++    }
++}
++
++/// A send's work as the helpers are handed it: it lives on the submitting
++/// thread's stack until every helper handed it has said it is done.
++struct ParPtr(*const ParCopies<'static>);
++// SAFETY: the submitting thread waits for every helper it handed the
++// pointer to before the work it points at goes.
++unsafe impl Send for ParPtr {}
++
++type ParHand = std::sync::mpsc::Sender<(ParPtr, std::sync::mpsc::Sender<()>)>;
++
++/// The helpers, started at the first send that needs them.
++fn par_helpers() -> &'static Mutex<Vec<ParHand>> {
++    static HELPERS: OnceLock<Mutex<Vec<ParHand>>> = OnceLock::new();
++    HELPERS.get_or_init(|| {
++        let mut hands = Vec::new();
++        for k in 0..COPY_HELPERS {
++            let (hand, take) = std::sync::mpsc::channel::<(ParPtr, std::sync::mpsc::Sender<()>)>();
++            let spawned = std::thread::Builder::new().name(format!("larp-copies-{k}")).spawn(move || {
++                // Ahead of the title's busy threads (some run at "highest"): the
++                // submitting thread waits for this one's parts.
++                // SAFETY: a plain call on this thread.
++                unsafe {
++                    let _ = windows::Win32::System::Threading::SetThreadPriority(
++                        windows::Win32::System::Threading::GetCurrentThread(),
++                        windows::Win32::System::Threading::THREAD_PRIORITY_HIGHEST,
++                    );
++                }
++                while let Ok((job, done)) = take.recv() {
++                    // SAFETY: the sender waits for `done` before the work goes.
++                    let job = unsafe { &*job.0 };
++                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.work()));
++                    let _ = done.send(());
++                }
++            });
++            match spawned {
++                Ok(_) => hands.push(hand),
++                Err(e) => tracing::warn!(error = %e, "copy queue: a helper thread could not start"),
++            }
++        }
++        tracing::info!(helpers = hands.len(), "copy queue: large sends' copies are recorded on several threads (LARP_PAR_COPIES)");
++        Mutex::new(hands)
++    })
++}
++
++/// Runs `job` on the submitting thread and the helpers together, and
++/// returns once every part is recorded.
++fn par_copies_run(job: &ParCopies<'_>) {
++    let ptr = std::ptr::from_ref(job).cast::<ParCopies<'static>>();
++    let (done, finished) = std::sync::mpsc::channel::<()>();
++    let mut handed = 0;
++    {
++        let hands = par_helpers().lock().unwrap_or_else(|e| e.into_inner());
++        // No more helpers than parts beyond this thread's.
++        for hand in hands.iter().take(job.segs.len().saturating_sub(1)) {
++            if hand.send((ParPtr(ptr), done.clone())).is_ok() {
++                handed += 1;
++            }
++        }
++    }
++    drop(done);
++    job.work();
++    for _ in 0..handed {
++        if finished.recv().is_err() {
++            break;
++        }
++    }
++}
++
+ /// Copies were sent to the copy queue ([`Host::copy_send`]) that its fence
+ /// is not yet signalled behind: signalled where the next host submission's
+ /// queue goes behind them ([`Host::behind_copies`]).
+@@ -611,7 +750,8 @@
+     copy_say!(
+         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
+          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
+-         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
++         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached; sends recorded on several \
++         threads {:.1} (in {:.1} lists)",
+         h.0,
+         h.1,
+         o.0,
+@@ -624,6 +764,8 @@
+         n(c[COPY_SIGNAL_COUNT]),
+         n(waits[0]),
+         n(waits[1]),
++        n(PAR_COPIES_SENT[0].swap(0, Ordering::Relaxed)),
++        n(PAR_COPIES_SENT[1].swap(0, Ordering::Relaxed)),
+     );
+ }
+ 
+@@ -7227,6 +7369,11 @@
+         if runs.is_empty() {
+             return;
+         }
++        // Many copies: recorded on several threads at once (the submitting
++        // thread's time is the frame's: the card waits for the submission).
++        if opt && self.copy_send_parallel(number, copies, &mut runs) {
++            return;
++        }
+         let emit_run = |list: &ID3D12GraphicsCommandList,
+                         run: &mut [usize],
+                         local: &mut [u64; 2 * COPY_CLASSES]| unsafe {
+@@ -7276,7 +7423,9 @@
+             let Some((lease, list)) = self.copy_list() else {
+                 fail(format_args!("no list for the copy queue"));
+             };
+-            if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
++            let list7 = list.cast::<ID3D12GraphicsCommandList7>();
++            COPY_LIST7.store(if list7.is_ok() { 1 } else { 2 }, Ordering::Relaxed);
++            if let Ok(list7) = list7 {
+                 let global = D3D12_GLOBAL_BARRIER {
+                     SyncBefore: D3D12_BARRIER_SYNC_COPY,
+                     SyncAfter: D3D12_BARRIER_SYNC_COPY,
+@@ -7350,6 +7499,190 @@
+         }
+     }
+ 
++    /// [`Host::copy_send_refs`] with its copies recorded on several threads
++    /// at once: false (nothing done) where there are too few to be worth it,
++    /// where it is off (`LARP_PAR_COPIES=0`), or where runs would need a
++    /// barrier and lists cannot take enhanced barriers.
++    ///
++    /// Recording the fed heap's copies, one `CopyBufferRegion` each (some
++    /// 5,700 a frame in the world, about 4 ms a frame), was the largest part
++    /// of the title's `ExecuteCommandLists` on its submitting thread, and the
++    /// card waits for that submission. Here each run's copies, merged as the
++    /// one-thread path merges them, are cut into parts recorded into lists of
++    /// their own by the submitting thread and [`COPY_HELPERS`] helper threads
++    /// (each on its own allocators, `crate::allocators`), then sent in one
++    /// `ExecuteCommandLists` call in the runs' order. A run after the first
++    /// begins with the same global copy barrier the one-list path puts
++    /// between runs (in its first part's list: a barrier orders what the
++    /// queue ran before it, in earlier lists too); the parts of one run write
++    /// no byte another part writes, as its copies do not.
++    fn copy_send_parallel(&self, number: u64, copies: &[CopyRef<'_>], runs: &mut [Vec<usize>]) -> bool {
++        if !par_copies_on() {
++            return false;
++        }
++        let total: usize = runs.iter().map(Vec::len).sum();
++        if total < PAR_COPIES_AT {
++            return false;
++        }
++        if runs.len() > 1 && COPY_LIST7.load(Ordering::Relaxed) != 1 {
++            return false;
++        }
++        // Each run merged as `emit_run` merges it (same destination and
++        // source, contiguous at both ends), in its sorted order.
++        let mut ops: Vec<CopyOp<'_>> = Vec::with_capacity(total);
++        let mut segs: Vec<(bool, usize, usize)> = Vec::new();
++        for (r, run) in runs.iter_mut().enumerate() {
++            if run.len() > 2 {
++                run.sort_unstable_by_key(|&i| {
++                    let c = &copies[i];
++                    (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at)
++                });
++            }
++            let start = ops.len();
++            let mut i = 0;
++            while i < run.len() {
++                let first = &copies[run[i]];
++                let mut len = first.len;
++                while i + 1 < run.len() {
++                    let next = &copies[run[i + 1]];
++                    if next.class as usize == first.class as usize
++                        && next.to.as_raw() == first.to.as_raw()
++                        && next.from.as_raw() == first.from.as_raw()
++                        && first.at + len == next.at
++                        && first.offset + len == next.offset
++                    {
++                        len += next.len;
++                        i += 1;
++                    } else {
++                        break;
++                    }
++                }
++                ops.push(CopyOp {
++                    class: first.class as usize,
++                    to: first.to,
++                    from: first.from,
++                    at: first.at,
++                    offset: first.offset,
++                    len,
++                });
++                i += 1;
++            }
++            let n = ops.len() - start;
++            if n == 0 {
++                continue;
++            }
++            let parts = (n / PAR_COPIES_PART).clamp(1, COPY_HELPERS + 1);
++            let size = n.div_ceil(parts);
++            let mut a = start;
++            let mut first_part = true;
++            while a < start + n {
++                let b = (a + size).min(start + n);
++                segs.push((r > 0 && first_part, a, b));
++                first_part = false;
++                a = b;
++            }
++        }
++        let job = ParCopies {
++            ops: &ops,
++            segs: &segs,
++            next: std::sync::atomic::AtomicUsize::new(0),
++            out: Mutex::new((0..segs.len()).map(|_| None).collect()),
++            counts: [const { std::sync::atomic::AtomicU64::new(0) }; 2 * COPY_CLASSES],
++            failed: std::sync::atomic::AtomicBool::new(false),
++        };
++        par_copies_run(&job);
++        if job.failed.load(Ordering::Relaxed) {
++            fail(format_args!("copies could not be recorded for the copy queue"));
++        }
++        let smalls: Vec<Small> = job
++            .out
++            .into_inner()
++            .unwrap_or_else(|e| e.into_inner())
++            .into_iter()
++            .map(|s| match s {
++                Some(SendSmall(s)) => s,
++                None => fail(format_args!("a part of the copies was not recorded")),
++            })
++            .collect();
++        let lists: Vec<Option<ID3D12CommandList>> = smalls.iter().map(|(_, list)| list.cast().ok()).collect();
++        // SAFETY: closed lists of the copy queue's type; what they read and
++        // write the caller keeps until submission `number` has finished.
++        let sent = unsafe {
++            crate::submitzones::host(|| -> windows::core::Result<()> {
++                self.copy_queue.ExecuteCommandLists(&lists);
++                Ok(())
++            })
++        };
++        if let Err(e) = sent {
++            fail(format_args!("copies could not be sent on the copy queue ({e})"));
++        }
++        for small in smalls {
++            keep_copy(number, small);
++        }
++        for (idx, count) in job.counts.iter().enumerate() {
++            let val = count.load(Ordering::Relaxed);
++            if val != 0 {
++                COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
++            }
++        }
++        COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
++        COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
++        PAR_COPIES_SENT[0].fetch_add(1, Ordering::Relaxed);
++        PAR_COPIES_SENT[1].fetch_add(segs.len() as u64, Ordering::Relaxed);
++        true
++    }
++
++    /// One part of [`Host::copy_send_parallel`]'s copies, recorded into a
++    /// copy list of this thread's and closed: the list and its lease.
++    fn record_copies(
++        &self,
++        barrier: bool,
++        ops: &[CopyOp<'_>],
++        counts: &[std::sync::atomic::AtomicU64; 2 * COPY_CLASSES],
++    ) -> Option<Small> {
++        let (lease, list) = self.copy_list()?;
++        let mut local = [0u64; 2 * COPY_CLASSES];
++        // SAFETY: `list` is open on this thread's copy allocator; the buffers
++        // stay live until the submission the copies go ahead of finishes.
++        let recorded = unsafe {
++            (|| -> windows::core::Result<()> {
++                if barrier {
++                    let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
++                    let global = D3D12_GLOBAL_BARRIER {
++                        SyncBefore: D3D12_BARRIER_SYNC_COPY,
++                        SyncAfter: D3D12_BARRIER_SYNC_COPY,
++                        AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
++                        AccessAfter: D3D12_BARRIER_ACCESS_COPY_DEST,
++                    };
++                    let group = D3D12_BARRIER_GROUP {
++                        Type: D3D12_BARRIER_TYPE_GLOBAL,
++                        NumBarriers: 1,
++                        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
++                    };
++                    list7.Barrier(&[group]);
++                }
++                for op in ops {
++                    list.CopyBufferRegion(op.to, op.at, op.from, op.offset, op.len);
++                    local[2 * op.class] += 1;
++                    local[2 * op.class + 1] += op.len;
++                }
++                list.Close()
++            })()
++        };
++        for (idx, val) in local.into_iter().enumerate() {
++            if val != 0 {
++                counts[idx].fetch_add(val, Ordering::Relaxed);
++            }
++        }
++        match recorded {
++            Ok(()) => Some((lease, list)),
++            Err(e) => {
++                tracing::warn!(error = %e, "copy queue: a part of the copies could not be recorded");
++                None
++            }
++        }
++    }
++
+     /// Host queue `queue` runs nothing sent to it from here on before the
+     /// copy queue has run everything sent to it so far ([`Host::copy_send`]):
+     /// the copy queue's fence signalled behind what it was sent since its
+diff -ruN --strip-trailing-cr -x target -x '*.orig' -x '*.rej' /c/dev/bench/pristine/larp-1.2.2/crates/larp-gpu/src/lib.rs larp-1.2.2/crates/larp-gpu/src/lib.rs
+--- /c/dev/bench/pristine/larp-1.2.2/crates/larp-gpu/src/lib.rs	2026-12-09 16:09:35.048400100 +0300
++++ larp-1.2.2/crates/larp-gpu/src/lib.rs	2026-12-08 13:45:50.780834500 +0300
+@@ -36,6 +36,7 @@
+ #[cfg(feature = "diagnostics")]
+ mod passes;
+ pub mod pager;
++mod freeunits;
+ pub mod pieces;
+ /// Streamed mip levels on the card, under handles (in the title's memory's place).
+ pub mod mips;
+diff -ruN --strip-trailing-cr -x target -x '*.orig' -x '*.rej' /c/dev/bench/pristine/larp-1.2.2/crates/larp-gpu/src/perf_flags.rs larp-1.2.2/crates/larp-gpu/src/perf_flags.rs
+--- /c/dev/bench/pristine/larp-1.2.2/crates/larp-gpu/src/perf_flags.rs	2026-12-09 16:09:35.071004100 +0300
++++ larp-1.2.2/crates/larp-gpu/src/perf_flags.rs	2026-12-08 19:16:55.300314400 +0300
+@@ -30,6 +30,24 @@
+ }
+ 
+ #[inline]
++pub(crate) fn fast_free_units() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    env_bool(&ON, "LARP_FAST_FREE_UNITS", "streamed pieces' room found by length class")
++}
++
++#[inline]
++pub(crate) fn wide_stripes() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    env_bool(&ON, "LARP_WIDE_STRIPES", "view records guarded by 4096 stripes")
++}
++
++#[inline]
++pub(crate) fn feed_unlocked() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    env_bool(&ON, "LARP_FEED_UNLOCKED", "the fed heap's bytes taken outside its lock")
++}
++
++#[inline]
+ pub(crate) fn opt_copy_batch() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+     env_bool(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
+@@ -80,3 +98,9 @@
+         }
+     }
+ }
++
++#[inline]
++pub(crate) fn pipeline_wait_boost() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    env_bool(&ON, "LARP_PIPELINE_WAIT_BOOST", "pipeline workers raised while a title thread waits for a pipeline")
++}
+diff -ruN --strip-trailing-cr -x target -x '*.orig' -x '*.rej' /c/dev/bench/pristine/larp-1.2.2/crates/larp-gpu/src/pieces.rs larp-1.2.2/crates/larp-gpu/src/pieces.rs
+--- /c/dev/bench/pristine/larp-1.2.2/crates/larp-gpu/src/pieces.rs	2026-12-09 16:09:35.071004100 +0300
++++ larp-1.2.2/crates/larp-gpu/src/pieces.rs	2026-12-08 13:46:04.397753600 +0300
+@@ -249,7 +249,7 @@
+     /// The slots it takes.
+     slots: u32,
+     /// A large buffer's free units: first unit → units, apart.
+-    free: Option<BTreeMap<u32, u32>>,
++    free: Option<crate::freeunits::FreeUnits>,
+     /// A large buffer that is a reserved one: its memory follows its
+     /// pieces' spans.
+     sparse: Option<Arc<crate::sparse::Sparse>>,
+@@ -359,7 +359,7 @@
+             match rest {
+                 Rest::Units(slot, first, n, span) => {
+                     if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
+-                        give(free, first, n);
++                        free.give(first, n);
+                     }
+                     if let Some(span) = span {
+                         dropped.push(SettledDrop::Span(span));
+@@ -455,7 +455,7 @@
+             }
+             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
+         }
+-        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
++        let free = large.then(|| crate::freeunits::FreeUnits::new(UNITS));
+         self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
+         if large {
+             self.large_made += 1;
+@@ -480,7 +480,9 @@
+         let mut found = None;
+         for (&slot, b) in &mut self.buffers {
+             let Some(free) = b.free.as_mut() else { continue };
+-            if let Some(first) = take_units(free, n) {
++            let taken = if crate::perf_flags::fast_free_units() { free.take(n) } else { free.take_walk(n) };
++            if let Some((first, looked)) = taken {
++                PLACING[3].fetch_add(u64::from(looked), Relaxed);
+                 found = Some((slot, first));
+                 break;
+             }
+@@ -490,7 +492,7 @@
+             None => {
+                 let slot = self.new_buffer(1, LARGE, true)?;
+                 let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
+-                (slot, take_units(free, n)?)
++                (slot, if crate::perf_flags::fast_free_units() { free.take(n) } else { free.take_walk(n) }?.0)
+             }
+         };
+         let offset = u64::from(first) * UNIT;
+@@ -500,7 +502,7 @@
+                 Some(span) => Some(span),
+                 None => {
+                     if let Some(free) = b.free.as_mut() {
+-                        give(free, first, n);
++                        free.give(first, n);
+                     }
+                     add(NO_BUFFER, 1);
+                     return None;
+@@ -624,32 +626,6 @@
+     Some(cut)
+ }
+ 
+-/// `n` units from the first free run that has them.
+-fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
+-    let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
+-    free.remove(&first);
+-    if len > n {
+-        free.insert(first + n, len - n);
+-    }
+-    Some(first)
+-}
+-
+-/// Units `[first, first + n)` free again, joined with their neighbours.
+-fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
+-    if let Some((&a, &len)) = free.range(..first).next_back()
+-        && a + len == first
+-    {
+-        free.remove(&a);
+-        first = a;
+-        n += len;
+-    }
+-    if let Some(&len) = free.get(&(first + n)) {
+-        free.remove(&(first + n));
+-        n += len;
+-    }
+-    free.insert(first, n);
+-}
+-
+ static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
+ static SAID_BUFFER: std::sync::Once = std::sync::Once::new();
+ static SAID_UPLOAD: std::sync::Once = std::sync::Once::new();
+@@ -681,6 +657,7 @@
+         return None;
+     }
+     let _zone = larp_tracy::zone!("pieces: made");
++    let timed = std::time::Instant::now();
+     #[cfg(feature = "diagnostics")]
+     let began = std::time::Instant::now();
+     let kind = kind_of(vtable);
+@@ -745,6 +722,7 @@
+         s.by_object.insert(object, address);
+         (address, id)
+     };
++    let table_ns = timed.elapsed().as_nanos() as u64;
+     if !settled_drop.is_empty() {
+         crate::host::reap_now(0, settled_drop);
+     }
+@@ -755,9 +733,55 @@
+     add(MADE_BYTES, len as u64);
+     #[cfg(feature = "diagnostics")]
+     add(MADE_US, began.elapsed().as_micros() as u64);
++    placing(table_ns, timed.elapsed().as_nanos() as u64);
+     Some(address)
+ }
+ 
++/// Since the last placing line: makings, ns in the table's work under its
++/// lock (finding room first), the longest of those, free runs looked at,
++/// ns in all of the makings (the bytes' read included), the longest of those.
++static PLACING: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
++
++/// Counts a making ([`make`]) and, with `LARP_CARD_TIMES`, says the
++/// makings' cost every ten seconds: they run on the thread that makes the
++/// title's buffer objects, the one that drives its frames.
++fn placing(table_ns: u64, all_ns: u64) {
++    PLACING[0].fetch_add(1, Relaxed);
++    PLACING[1].fetch_add(table_ns, Relaxed);
++    PLACING[2].fetch_max(table_ns, Relaxed);
++    PLACING[4].fetch_add(all_ns, Relaxed);
++    PLACING[5].fetch_max(all_ns, Relaxed);
++    if !crate::cardzones::times() {
++        return;
++    }
++    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
++    let Ok(mut last) = LAST.try_lock() else { return };
++    let now = std::time::Instant::now();
++    let Some(then) = *last else {
++        *last = Some(now);
++        return;
++    };
++    let secs = now.duration_since(then).as_secs_f64();
++    if secs < 10.0 {
++        return;
++    }
++    *last = Some(now);
++    let c: [u64; 6] = std::array::from_fn(|i| PLACING[i].swap(0, Relaxed));
++    let runs: Vec<usize> = state()
++        .as_ref()
++        .map(|s| s.buffers.values().filter_map(|b| b.free.as_ref().map(|f| f.runs())).collect())
++        .unwrap_or_default();
++    tracing::info!(
++        "pieces: makings over {secs:.0} s: {:.0} a second, {:.2} ms a second of the making thread ({:.2} in the          table, finding room first; the longest {:.3} ms in the table, {:.3} ms in all), {:.1} free runs looked at          a making; free runs now by large buffer {runs:?}",
++        c[0] as f64 / secs,
++        c[4] as f64 / 1e6 / secs,
++        c[1] as f64 / 1e6 / secs,
++        c[2] as f64 / 1e6,
++        c[5] as f64 / 1e6,
++        c[3] as f64 / c[0].max(1) as f64,
++    );
++}
++
+ /// The piece made at `address` was not used after all (the title's
+ /// creation failed after it): released at once.
+ pub fn unmade(address: u64) {
+diff -ruN --strip-trailing-cr -x target -x '*.orig' -x '*.rej' /c/dev/bench/pristine/larp-1.2.2/crates/larp-gpu/src/pipeline/make.rs larp-1.2.2/crates/larp-gpu/src/pipeline/make.rs
+--- /c/dev/bench/pristine/larp-1.2.2/crates/larp-gpu/src/pipeline/make.rs	2026-12-09 16:09:35.071004100 +0300
++++ larp-1.2.2/crates/larp-gpu/src/pipeline/make.rs	2026-12-08 19:17:03.669523100 +0300
+@@ -738,6 +738,7 @@
+             }
+         }
+     }
++    boost_sync();
+     let started = Instant::now();
+     let here = claim(p);
+     if here {
+@@ -785,6 +786,7 @@
+                 compiled_driver_ms = format_args!("{:.1}", compiled.total_ms),
+                 compiled_longest_ms = format_args!("{:.1}", compiled.longest_ms),
+                 blocked_ms_total = format_args!("{:.3}", blocked_ms()),
++                workers_raised_times = BOOSTS.load(Ordering::Relaxed),
+                 "pipeline: a draw or dispatch waited for its pipeline in play"
+             );
+         }
+@@ -799,6 +801,61 @@
+     } else {
+         IN_WAIT.fetch_sub(1, Ordering::Relaxed);
+     }
++    drop(episode);
++    boost_sync();
++}
++
++/// The pipeline workers' threads ([`workers`]), opened to set their priority.
++static WORKER_THREADS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
++
++/// Whether the workers are raised now ([`boost_sync`]), and how often they were.
++static BOOSTED: Mutex<bool> = Mutex::new(false);
++static BOOSTS: AtomicU64 = AtomicU64::new(0);
++
++/// Notes the calling worker's thread for [`boost_sync`].
++fn note_worker_thread() {
++    use windows_sys::Win32::System::Threading::{GetCurrentThreadId, OpenThread, THREAD_SET_INFORMATION};
++    // SAFETY: opens our own thread; the handle is kept for the whole run.
++    let h = unsafe { OpenThread(THREAD_SET_INFORMATION, 0, GetCurrentThreadId()) };
++    if h as usize != 0 {
++        WORKER_THREADS.lock().unwrap_or_else(|e| e.into_inner()).push(h as usize);
++    }
++}
++
++/// Raises every pipeline worker above the title's threads while a title
++/// thread waits for a pipeline ([`wait_for`]), and puts them back after
++/// (`LARP_PIPELINE_WAIT_BOOST`, on unless 0).
++///
++/// In play the workers run below normal, and the title's threads keep
++/// every core busy. A draw that waited for the pipeline a worker was making
++/// (or for the driver, its lock held by a worker) stood still 3 to 8 s,
++/// about as long as Windows takes to boost a thread that is ready and
++/// never run: 9 of the last 30 runs had one (3.0, 3.8, 6.9, 6.9, 7.7, 7.9 s).
++fn boost_sync() {
++    if !crate::perf_flags::pipeline_wait_boost() {
++        return;
++    }
++    use windows_sys::Win32::System::Threading::{
++        SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
++    };
++    let mut boosted = BOOSTED.lock().unwrap_or_else(|e| e.into_inner());
++    let want = IN_WAIT.load(Ordering::Relaxed) != 0;
++    if want == *boosted {
++        return;
++    }
++    *boosted = want;
++    let priority = if want {
++        BOOSTS.fetch_add(1, Ordering::Relaxed);
++        THREAD_PRIORITY_HIGHEST
++    } else if raised_now(holding_input(), raise_in_hold()) {
++        THREAD_PRIORITY_NORMAL
++    } else {
++        THREAD_PRIORITY_BELOW_NORMAL
++    };
++    for &h in WORKER_THREADS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
++        // SAFETY: a handle opened by `note_worker_thread`, never closed.
++        unsafe { SetThreadPriority(h as _, priority) };
++    }
+ }
+ 
+ /// A wait for a pipeline long enough to be seen as a hitch.
+@@ -1676,6 +1733,7 @@
+                 builder = builder.stack_size(stack);
+             }
+             let spawned = builder.spawn(move || {
++                    note_worker_thread();
+                     let mut raised: Option<bool> = None;
+                     loop {
+                         if leaves(i, steady, holding_input()) {
+diff -ruN --strip-trailing-cr -x target -x '*.orig' -x '*.rej' /c/dev/bench/pristine/larp-1.2.2/crates/larp-gpu/src/queue.rs larp-1.2.2/crates/larp-gpu/src/queue.rs
+--- /c/dev/bench/pristine/larp-1.2.2/crates/larp-gpu/src/queue.rs	2026-12-09 16:09:35.086838300 +0300
++++ larp-1.2.2/crates/larp-gpu/src/queue.rs	2026-12-08 11:53:13.711419800 +0300
+@@ -962,6 +962,17 @@
+     let _ = ON_PRESENT.set(hook);
+ }
+ 
++/// The system id of the thread that last presented (0 before the first
++/// present).
++static PRESENTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
++
++/// The system id of the title's thread that presents its frames (0 before
++/// the first present): the thread every frame passes through
++/// (`larp-loader`'s frame lane).
++pub fn presenter() -> u32 {
++    PRESENTER.load(Ordering::Relaxed)
++}
++
+ /// Frames presented so far ([`FRAMES`]).
+ pub(crate) fn presented() -> u64 {
+     FRAMES.load(Ordering::Relaxed)
+@@ -1002,6 +1013,8 @@
+     _parameters: *const u8,
+ ) -> HRESULT {
+     larp_tracy::title_thread_name("title: presents");
++    // SAFETY: a plain query.
++    PRESENTER.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
+     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
+     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
+     #[cfg(feature = "diagnostics")]
+diff -ruN --strip-trailing-cr -x target -x '*.orig' -x '*.rej' /c/dev/bench/pristine/larp-1.2.2/crates/larp-hle/src/modules/d3d12x.rs larp-1.2.2/crates/larp-hle/src/modules/d3d12x.rs
+--- /c/dev/bench/pristine/larp-1.2.2/crates/larp-hle/src/modules/d3d12x.rs	2026-12-09 16:09:35.120603200 +0300
++++ larp-1.2.2/crates/larp-hle/src/modules/d3d12x.rs	2026-12-08 14:24:50.966200800 +0300
+@@ -49,6 +49,9 @@
+ /// Our own compiled shaders in place of translations, for the run's start and the offline
+ /// translator.
+ pub use larp_gpu::shader_replace;
++/// The system id of the title's thread that presents (`larp-loader`'s frame lane).
++pub use larp_gpu::framewaits::frame_threads;
++pub use larp_gpu::queue::presenter;
+ 
+ /// Caps implicit swapchain sizing (used when no explicit resolution was requested)
+ /// so a high-res UI overlay plane does not inflate a default Series S swapchain to 4K.
+diff -ruN --strip-trailing-cr -x target -x '*.orig' -x '*.rej' /c/dev/bench/pristine/larp-1.2.2/crates/larp-loader/Cargo.toml larp-1.2.2/crates/larp-loader/Cargo.toml
+--- /c/dev/bench/pristine/larp-1.2.2/crates/larp-loader/Cargo.toml	2026-12-09 16:09:35.163986600 +0300
++++ larp-1.2.2/crates/larp-loader/Cargo.toml	2026-12-08 02:33:06.791803200 +0300
+@@ -26,6 +26,7 @@
+     "Win32_System_Memory",
+     "Win32_System_Performance",
+     "Win32_System_Threading",
++    "Wdk_System_SystemInformation",
+ ] }
+ 
+ [features]
+diff -ruN --strip-trailing-cr -x target -x '*.orig' -x '*.rej' /c/dev/bench/pristine/larp-1.2.2/crates/larp-loader/src/boost.rs larp-1.2.2/crates/larp-loader/src/boost.rs
+--- /c/dev/bench/pristine/larp-1.2.2/crates/larp-loader/src/boost.rs	1970-01-01 03:00:00.000000000 +0300
++++ larp-1.2.2/crates/larp-loader/src/boost.rs	2026-12-08 14:26:08.287075400 +0300
+@@ -0,0 +1,366 @@
++//! The frame lane: the title's threads a frame waits for get a processor
++//! before the many that help them.
++//!
++//! The title runs some thirty threads of its own beside ours: the audio
++//! thread, the thread that drives each frame, the thread that presents, and
++//! pools of workers that each run a third of the time or less. On a host with
++//! fewer cores than the console's fourteen processors, when a frame's
++//! parallel work starts the workers fill every processor, and the thread
++//! that drives the frame, though it could run, waits for one: on a six-core
++//! host 15 to 19% of the time in the world (the sampler, `crate::sampler`:
++//! run 66 to 77%, ready 15 to 19%). Its time is the frame's time; the
++//! workers' is not. The title gives its busy threads priorities of its own
++//! (the audio thread a high one), so raising only threads at normal priority
++//! raised none (this module's first form).
++//!
++//! `LARP_BOOST`:
++//! - `0`, or not set: nothing is done.
++//! - `lane`: once a second a thread of ours reads the time and switches each
++//!   thread of the process used (`NtQuerySystemInformation`, the sampler's
++//!   snapshot). The lane is the thread that presents (`presenter`, from
++//!   `larp-gpu`) and the driver: the title's busiest thread (started in one of
++//!   its images) that used [`DRIVER_AT`] of a core or more over the last two
++//!   seconds and switches [`DRIVER_SWITCHES`] times a second or more (the
++//!   audio thread, as busy, switches some 300 times; the frame's driver
++//!   thousands). Each is set to time-critical priority (in the process's
++//!   class), whatever the title gave it, and set again if the title changes
++//!   it; one that leaves the lane gets its priority back. The driver changes
++//!   only when another has been the busiest for [`STEADY`] reads in a row.
++//! - `solo`: `lane`, and the driver (the presenter until there is one) has a
++//!   core to itself: both hardware threads of the process's last core, which
++//!   every other thread of the process is kept off (each new thread within a
++//!   second of its start).
++//!
++//! - `chain`: the lane is the threads larp sees make the frame's own calls
++//!   (`frame_threads`, from `larp-gpu`): the one that polls the frame's
++//!   origin event, the one that waits for frame events, the one that
++//!   presents, the ones that send command lists. No guess from CPU time: a
++//!   thread is in the lane once it has made such a call, for as long as it
++//!   lives (at most [`CHAIN_MAX`]).
++//!
++//! Every [`REPORT`] seconds a line says the lane's threads, their share of a
++//! core and how often the title changed their priority back.
++
++use std::collections::HashMap;
++use std::time::{Duration, Instant};
++
++use windows_sys::Wdk::System::Threading::{NtQueryInformationThread, ThreadQuerySetWin32StartAddress};
++use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
++use windows_sys::Win32::System::Threading::{
++    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetProcessAffinityMask, GetThreadPriority,
++    OpenThread, SetThreadAffinityMask, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL, THREAD_QUERY_INFORMATION,
++    THREAD_SET_INFORMATION,
++};
++
++use crate::sampler::{SysThread, snapshot};
++
++/// Share of a core (over the last two seconds) a driver uses at least.
++const DRIVER_AT: f64 = 0.35;
++/// Switches a second a driver makes at least.
++const DRIVER_SWITCHES: f64 = 800.0;
++/// Reads in a row another thread must be the busiest to become the driver.
++const STEADY: u32 = 5;
++/// Threads at most in the `chain` lane.
++const CHAIN_MAX: usize = 8;
++/// Seconds between report lines.
++const REPORT: u32 = 20;
++
++#[derive(Clone, Copy, PartialEq)]
++enum Mode {
++    Lane,
++    Solo,
++    Chain,
++}
++
++struct Seen {
++    handle: HANDLE,
++    /// Whether it is the title's (started in one of its images).
++    title: bool,
++    /// Its CPU time (100 ns) at the last three reads, oldest first.
++    times: [i64; 3],
++    /// Its switches at the last three reads, oldest first.
++    switches: [u32; 3],
++    /// The priority it had before the lane took it, while in the lane.
++    before: Option<i32>,
++    /// Times its priority was found changed back while in the lane.
++    reset: u32,
++    /// In `solo`, the affinity it was given (0: none yet).
++    mask: usize,
++}
++
++/// Reads `LARP_BOOST` and, for `lane` or `solo`, starts the thread that keeps
++/// the frame lane. `presenter` gives the system id of the thread that
++/// presents (0 before the first present).
++pub fn boost_on_env(presenter: fn() -> u32, chain: fn() -> [u32; 4]) {
++    let mode = match std::env::var("LARP_BOOST").as_deref().map(str::trim) {
++        Ok("lane") => Mode::Lane,
++        Ok("solo") => Mode::Solo,
++        Ok("chain") => Mode::Chain,
++        Ok("0") | Ok("") | Err(_) => {
++            tracing::info!("frame lane: off (LARP_BOOST is lane or solo to set it)");
++            return;
++        }
++        Ok(other) => {
++            tracing::warn!("frame lane: LARP_BOOST={other} is none of 0, lane, solo and chain; off");
++            return;
++        }
++    };
++    let spawned = std::thread::Builder::new().name("larp-lane".into()).spawn(move || run(mode, presenter, chain));
++    if let Err(e) = spawned {
++        tracing::warn!(error = %e, "frame lane: could not start");
++    }
++}
++
++/// Both hardware threads of the process's last core, and the process's
++/// processors: (core, all). Windows numbers a core's two hardware threads
++/// next to each other, from an even number.
++fn last_core() -> Option<(usize, usize)> {
++    let (mut allowed, mut system) = (0usize, 0usize);
++    // SAFETY: plain queries into two locals.
++    if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut allowed, &mut system) } == 0 || allowed.count_ones() < 6 {
++        return None;
++    }
++    let high = usize::BITS - 1 - allowed.leading_zeros();
++    let core = (3usize << (high & !1)) & allowed;
++    Some((core, allowed))
++}
++
++fn run(mode: Mode, presenter: fn() -> u32, chain: fn() -> [u32; 4]) {
++    // SAFETY: plain queries.
++    let (process, me) = unsafe { (GetCurrentProcessId(), GetCurrentThreadId()) };
++    let solo = if mode == Mode::Solo {
++        match last_core() {
++            Some((core, all)) => {
++                tracing::info!(
++                    core = format_args!("{core:#x}"),
++                    others = format_args!("{:#x}", all & !core),
++                    "frame lane: solo; the frame's driver gets the last core to itself, every other thread the rest"
++                );
++                Some((core, all & !core))
++            }
++            None => {
++                tracing::warn!("frame lane: solo needs six processors or more; lane only");
++                None
++            }
++        }
++    } else if mode == Mode::Chain {
++        tracing::info!("frame lane: chain; the threads that make the frame's calls at time-critical priority");
++        None
++    } else {
++        tracing::info!("frame lane: lane; the presenting thread and the frame's driver at time-critical priority");
++        None
++    };
++    let mut buffer: Vec<u64> = vec![0; 1 << 17];
++    let mut now: Vec<SysThread> = Vec::with_capacity(512);
++    let mut seen: HashMap<u32, Seen> = HashMap::new();
++    let mut last = Instant::now();
++    // The last two reads' spans, in seconds.
++    let mut spans = [1.0f64; 2];
++    let mut driver: Option<u32> = None;
++    // The busiest candidate that is not the driver, and for how many reads.
++    let mut rival: (u32, u32) = (0, 0);
++    let mut lane: Vec<u32> = Vec::new();
++    let mut solo_thread: Option<u32> = None;
++    // Chain: each thread seen in a role, with the roles it was seen in
++    // (bits: 1 polls, 2 waits, 4 presents, 8 sends lists).
++    let mut chained: Vec<(u32, u8)> = Vec::new();
++    let mut ticks = 0u32;
++    loop {
++        std::thread::sleep(Duration::from_secs(1));
++        if !snapshot(&mut buffer, process, &mut now) {
++            continue;
++        }
++        ticks += 1;
++        spans = [spans[1], last.elapsed().as_secs_f64().max(0.1)];
++        last = Instant::now();
++        let mut alive = Vec::with_capacity(now.len());
++        for t in &now {
++            let id = t.thread as u32;
++            alive.push(id);
++            let time = t.kernel_time + t.user_time;
++            let entry = seen.entry(id).or_insert_with(|| open(id, time, t.context_switches));
++            entry.times = [entry.times[1], entry.times[2], time];
++            entry.switches = [entry.switches[1], entry.switches[2], t.context_switches];
++        }
++        seen.retain(|id, s| {
++            let keep = alive.contains(id);
++            if !keep && !s.handle.is_null() {
++                // SAFETY: we opened it.
++                unsafe { CloseHandle(s.handle) };
++            }
++            keep
++        });
++        lane.retain(|id| seen.contains_key(id));
++        if driver.is_some_and(|d| !seen.contains_key(&d)) {
++            driver = None;
++        }
++        let span = spans[0] + spans[1];
++        // Share of a core and switches a second over the last two reads.
++        let share = |s: &Seen| (s.times[2] - s.times[0]).max(0) as f64 / 1e7 / span;
++        let rate = |s: &Seen| f64::from(s.switches[2].wrapping_sub(s.switches[0])) / span;
++        // The driver: the busiest of the title's threads that switch often.
++        let busiest = seen
++            .iter()
++            .filter(|(id, s)| s.title && !s.handle.is_null() && **id != me && share(s) >= DRIVER_AT && rate(s) >= DRIVER_SWITCHES)
++            .max_by(|a, b| share(a.1).total_cmp(&share(b.1)))
++            .map(|(&id, _)| id);
++        match (driver, busiest) {
++            (_, None) => rival = (0, 0),
++            (Some(d), Some(b)) if d == b => rival = (0, 0),
++            (current, Some(b)) => {
++                rival = if rival.0 == b { (b, rival.1 + 1) } else { (b, 1) };
++                if current.is_none() || rival.1 >= STEADY {
++                    if let Some(old) = current {
++                        tracing::info!(old, new = b, "frame lane: another thread drives the frames now");
++                    } else {
++                        let s = &seen[&b];
++                        tracing::info!(
++                            thread = b,
++                            cpu = format_args!("{:.2}", share(s)),
++                            switches = format_args!("{:.0}", rate(s)),
++                            "frame lane: the frame's driver found"
++                        );
++                    }
++                    driver = Some(b);
++                    rival = (0, 0);
++                }
++            }
++        }
++        let p = presenter();
++        chained.retain(|(id, _)| seen.contains_key(id));
++        let wanted: Vec<u32> = if mode == Mode::Chain {
++            for (role, id) in chain().into_iter().enumerate() {
++                if id == 0 || id == me || !seen.contains_key(&id) {
++                    continue;
++                }
++                if let Some((_, roles)) = chained.iter_mut().find(|(c, _)| *c == id) {
++                    *roles |= 1 << role;
++                    continue;
++                }
++                if chained.len() < CHAIN_MAX {
++                    chained.push((id, 1 << role));
++                    let s = &seen[&id];
++                    tracing::info!(
++                        thread = id,
++                        role = ["polls the frame", "waits for frame events", "presents", "sends lists"][role],
++                        cpu = format_args!("{:.2}", share(s)),
++                        switches = format_args!("{:.0}", rate(s)),
++                        "frame lane: a thread of the frame's chain"
++                    );
++                }
++            }
++            chained.iter().map(|(id, _)| *id).collect()
++        } else {
++            [Some(p).filter(|&p| p != 0 && seen.contains_key(&p)), driver].into_iter().flatten().fold(Vec::new(), |mut v, id| {
++                if !v.contains(&id) {
++                    v.push(id);
++                }
++                v
++            })
++        };
++        // Out of the lane: the priority it had back.
++        for id in lane.iter().filter(|id| !wanted.contains(id)) {
++            let s = seen.get_mut(id).expect("kept above");
++            if let Some(before) = s.before.take() {
++                // SAFETY: an open thread handle.
++                unsafe { SetThreadPriority(s.handle, before) };
++                tracing::info!(thread = id, priority = before, "frame lane: a thread left the lane; its priority back");
++            }
++        }
++        // Into the lane, or kept there: time-critical.
++        for &id in &wanted {
++            let s = seen.get_mut(&id).expect("listed from it");
++            if s.handle.is_null() {
++                continue;
++            }
++            // SAFETY: an open thread handle.
++            let priority = unsafe { GetThreadPriority(s.handle) };
++            if priority == THREAD_PRIORITY_TIME_CRITICAL {
++                continue;
++            }
++            match s.before {
++                None => {
++                    s.before = Some(priority);
++                    tracing::info!(thread = id, from = priority, presents = id == p, "frame lane: a thread into the lane, at time-critical priority");
++                }
++                Some(_) => s.reset += 1,
++            }
++            // SAFETY: as above.
++            unsafe { SetThreadPriority(s.handle, THREAD_PRIORITY_TIME_CRITICAL) };
++        }
++        lane = wanted;
++        // Solo: the driver (else the presenter) on the last core, the rest off it.
++        if let Some((core, others)) = solo {
++            let pick = driver.or(Some(p).filter(|&p| p != 0 && seen.contains_key(&p)));
++            if pick != solo_thread {
++                tracing::info!(thread = pick, before = solo_thread, "frame lane: the thread with a core to itself");
++                solo_thread = pick;
++            }
++            for (&id, s) in seen.iter_mut() {
++                if s.handle.is_null() {
++                    continue;
++                }
++                let mask = if Some(id) == solo_thread { core } else { others };
++                if s.mask != mask {
++                    // SAFETY: an open thread handle; the mask lies in the
++                    // process's. (A refusal is not asked again.)
++                    unsafe { SetThreadAffinityMask(s.handle, mask) };
++                    s.mask = mask;
++                }
++            }
++        }
++        if ticks % REPORT == 0 {
++            let said: Vec<String> = lane
++                .iter()
++                .map(|id| {
++                    let s = &seen[id];
++                    let roles = chained.iter().find(|(c, _)| c == id).map_or(0, |(_, r)| *r);
++                    let named: Vec<&str> = ["polls", "waits", "presents", "sends"]
++                        .into_iter()
++                        .enumerate()
++                        .filter(|(i, _)| roles & (1 << i) != 0)
++                        .map(|(_, n)| n)
++                        .collect();
++                    format!(
++                        "{id}{}{}{}: {:.2} of a core, {:.0} switches/s, priority set back {} times",
++                        if *id == p { " (presents)" } else { "" },
++                        if Some(*id) == driver { " (drives)" } else { "" },
++                        if named.is_empty() { String::new() } else { format!(" ({})", named.join(", ")) },
++                        share(s),
++                        rate(s),
++                        s.reset
++                    )
++                })
++                .collect();
++            let mut said = said;
++            if let Some(d) = driver.filter(|d| mode == Mode::Chain && !lane.contains(d)) {
++                let s = &seen[&d];
++                said.push(format!("the busiest title thread {d}, not in the chain: {:.2} of a core, {:.0} switches/s", share(s), rate(s)));
++            }
++            tracing::info!("frame lane: {}", if said.is_empty() { "empty".to_owned() } else { said.join("; ") });
++        }
++    }
++}
++
++/// A thread first seen: its handle, and whether it is the title's.
++fn open(id: u32, time: i64, switches: u32) -> Seen {
++    // SAFETY: opens a thread of this process for queries, priority and affinity.
++    let handle = unsafe { OpenThread(THREAD_QUERY_INFORMATION | THREAD_SET_INFORMATION, 0, id) };
++    let mut title = false;
++    if !handle.is_null() {
++        let mut start = 0usize;
++        // SAFETY: writes one pointer-sized start address.
++        unsafe {
++            NtQueryInformationThread(
++                handle,
++                ThreadQuerySetWin32StartAddress,
++                (&raw mut start).cast(),
++                size_of::<usize>() as u32,
++                std::ptr::null_mut(),
++            )
++        };
++        // The title's images are loaded as `larp-image-<hash>.dll`.
++        title = crate::crash::locate(start).starts_with("larp-image-");
++    }
++    Seen { handle, title, times: [time; 3], switches: [switches; 3], before: None, reset: 0, mask: 0 }
++}
+diff -ruN --strip-trailing-cr -x target -x '*.orig' -x '*.rej' /c/dev/bench/pristine/larp-1.2.2/crates/larp-loader/src/crash.rs larp-1.2.2/crates/larp-loader/src/crash.rs
+--- /c/dev/bench/pristine/larp-1.2.2/crates/larp-loader/src/crash.rs	2026-12-09 16:09:35.166008500 +0300
++++ larp-1.2.2/crates/larp-loader/src/crash.rs	2026-12-08 02:21:32.110159900 +0300
+@@ -663,6 +663,20 @@
+ /// Registers that point into the copied range are moved into the copy; a
+ /// frame register that points elsewhere ends the walk.
+ pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mut Vec<u64>) {
++    unwind_copy_within(context, copy, len, frames, &|_| true);
++}
++
++/// [`unwind_copy`] that walks only through code `known` accepts: it stops
++/// at the first frame outside it. The sampler takes only loaded images'
++/// code: a function table registered at run time for code outside any
++/// image can name memory that is gone (one faulted the lookup).
++pub(crate) fn unwind_copy_within(
++    context: CONTEXT,
++    copy: &[u8],
++    len: usize,
++    frames: &mut Vec<u64>,
++    known: &dyn Fn(u64) -> bool,
++) {
+     let mut aligned = Aligned16(context);
+     let context = &mut aligned.0;
+     frames.push(context.Rip);
+@@ -684,7 +698,7 @@
+     move_all(context);
+     while frames.len() < MAX_FRAMES {
+         let rsp = context.Rsp as usize;
+-        if rsp < buf_lo || rsp + 8 > buf_hi {
++        if rsp < buf_lo || rsp + 8 > buf_hi || !known(context.Rip) {
+             break;
+         }
+         let mut image = 0;
+diff -ruN --strip-trailing-cr -x target -x '*.orig' -x '*.rej' /c/dev/bench/pristine/larp-1.2.2/crates/larp-loader/src/lib.rs larp-1.2.2/crates/larp-loader/src/lib.rs
+--- /c/dev/bench/pristine/larp-1.2.2/crates/larp-loader/src/lib.rs	2026-12-09 16:09:35.166008500 +0300
++++ larp-1.2.2/crates/larp-loader/src/lib.rs	2026-12-08 11:15:07.707988100 +0300
+@@ -28,8 +28,10 @@
+ pub mod prepare;
+ pub mod ps5_rumble;
+ mod after;
++mod boost;
+ pub mod callhook;
+ mod relocate;
++mod sampler;
+ mod replay;
+ pub mod resolve;
+ mod stacks;
+@@ -51,6 +53,8 @@
+ pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
+ pub use hooks::{watchdog_heartbeat, watchdog_quit_flag};
+ pub use resolve::{ImportResolver, Provenance, Resolution};
++pub use boost::boost_on_env;
++pub use sampler::sample_on_env;
+ pub use stacks::{dump_stacks, dump_stacks_on_schedule};
+ pub use threads::disable_thread_calls;
+ pub use thunks::UnimplementedPolicy;
+diff -ruN --strip-trailing-cr -x target -x '*.orig' -x '*.rej' /c/dev/bench/pristine/larp-1.2.2/crates/larp-loader/src/sampler.rs larp-1.2.2/crates/larp-loader/src/sampler.rs
+--- /c/dev/bench/pristine/larp-1.2.2/crates/larp-loader/src/sampler.rs	1970-01-01 03:00:00.000000000 +0300
++++ larp-1.2.2/crates/larp-loader/src/sampler.rs	2026-12-08 16:16:10.125485100 +0300
+@@ -0,0 +1,913 @@
++//! A sampling profiler of the whole process, built in: where the CPU time of
++//! every thread goes, function by function, the title's code, ours, the
++//! driver's and the system's alike; and how often threads that could run
++//! wait for a processor, and where threads wait for each other.
++//!
++//! `LARP_SAMPLE=<seconds>[,<hz>[,<window seconds>]]` starts it that many
++//! seconds after launch (past the loading), at `hz` rounds a second (400 by
++//! default), and says what it found every `window` seconds (30 by default)
++//! in the log, under `larp_loader::sampler`.
++//!
++//! Each round reads the state of every thread of the process from the
++//! system in one call (`NtQuerySystemInformation`): running on a processor,
++//! ready (it could run, and waits for a processor), or waiting (for an
++//! event, a lock, a sleep). A running thread is sampled: suspended only
++//! while its registers and the top of its stack are copied into buffers
++//! made beforehand (it may hold the heap's lock), then unwound in the copy
++//! after it is let go, through loaded images' code only. Every tenth round
++//! the waiting threads are sampled the same way, for where they wait.
++//!
++//! A sample of a running thread stands for one round's time: the profile is
++//! in milliseconds of one core a second (100 is one core kept busy). A
++//! function is known by its start, from the unwind tables every image
++//! registers (the title's too: it is loaded as a module), and named from
++//! the symbols (`dbghelp`, ours from larp.pdb beside larp.exe) or as
++//! `module+rva`. Inclusive counts a function once per sample wherever it is
++//! on the stack; exclusive only where the thread was.
++
++use std::collections::HashMap;
++use std::ffi::c_void;
++use std::time::{Duration, Instant};
++
++use windows_sys::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
++use windows_sys::Wdk::System::Threading::{NtQueryInformationThread, ThreadBasicInformation, ThreadQuerySetWin32StartAddress};
++use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
++use windows_sys::Win32::System::Diagnostics::Debug::{
++    CONTEXT, CONTEXT_FULL_AMD64, GetThreadContext, ReadProcessMemory, RtlLookupFunctionEntry, SYMBOL_INFO,
++    SymFromAddr, SymInitialize, SymSetOptions,
++};
++use windows_sys::Win32::System::Diagnostics::ToolHelp::{
++    CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
++};
++use windows_sys::Win32::System::Threading::{
++    GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, GetThreadDescription, OpenThread, ResumeThread,
++    SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
++};
++
++use crate::crash::{MAX_FRAMES, locate, unwind_copy_within};
++
++/// The top of a stack copied for a walk: enough for the frames that matter.
++const COPY_BYTES: usize = 48 << 10;
++const COPY_SLACK: usize = 16 << 10;
++/// Lines of each list in a report.
++const TOP: usize = 40;
++/// Threads with a list of their own in a report, and lines in each.
++const TOP_THREADS: usize = 12;
++const TOP_PER_THREAD: usize = 12;
++/// Waiting threads are sampled every this many rounds.
++const WAIT_EVERY: u64 = 10;
++
++/// `KTHREAD_STATE`: running, ready, waiting, and the deferred ready of a
++/// thread made ready on another processor.
++const READY: u32 = 1;
++const RUNNING: u32 = 2;
++const WAITING: u32 = 5;
++const DEFERRED_READY: u32 = 7;
++
++/// `GetThreadContext` wants a 16-byte aligned context.
++#[repr(C, align(16))]
++struct Aligned(CONTEXT);
++
++/// `SYSTEM_THREAD_INFORMATION` (x64, 0x50 bytes).
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub(crate) struct SysThread {
++    pub(crate) kernel_time: i64,
++    pub(crate) user_time: i64,
++    create_time: i64,
++    wait_time: u32,
++    start: usize,
++    process: usize,
++    pub(crate) thread: usize,
++    priority: i32,
++    base_priority: i32,
++    pub(crate) context_switches: u32,
++    pub(crate) state: u32,
++    wait_reason: u32,
++}
++const _: () = assert!(size_of::<SysThread>() == 0x50);
++/// `SYSTEM_PROCESS_INFORMATION` (x64): its size, where its thread count
++/// and its id lie.
++const PROCESS_SIZE: usize = 0x100;
++const PROCESS_THREADS_AT: usize = 4;
++const PROCESS_ID_AT: usize = 0x50;
++
++struct Thread {
++    handle: HANDLE,
++    /// Its stack's base (the top: stacks grow down from it).
++    high: usize,
++    /// Its name, or where it started.
++    name: String,
++    /// User and kernel time (100 ns) and context switches at the window's
++    /// start, and now.
++    first: (i64, u32),
++    last: (i64, u32),
++}
++
++#[derive(Default, Clone, Copy)]
++struct States {
++    running: u64,
++    ready: u64,
++    waiting: u64,
++}
++
++#[derive(Default)]
++struct Window {
++    states: HashMap<u32, States>,
++    /// Running samples: exclusive and inclusive by function.
++    exclusive: HashMap<u64, u64>,
++    inclusive: HashMap<u64, u64>,
++    by_thread: HashMap<(u32, u64), u64>,
++    by_thread_incl: HashMap<(u32, u64), u64>,
++    /// (caller, callee) of running samples' first frames.
++    edges: HashMap<(u64, u64), u64>,
++    /// Waiting samples: by the first frame outside the system's libraries
++    /// and the one that called it, and by thread.
++    waits: HashMap<(u64, u64), u64>,
++    waits_by_thread: HashMap<(u32, u64), u64>,
++    /// Running samples by thread and the first function outside the
++    /// title's code that the title's own frames called (0: in the title's
++    /// code itself): what each thread spends outside the title, by the
++    /// call it made out of it.
++    out_of_title: HashMap<(u32, u64), u64>,
++    /// Running samples whose leaf is outside larp.exe (the system's
++    /// libraries, the driver) under larp.exe's code: by the leaf and the
++    /// first three larp.exe frames above it (0: none).
++    under_ours: HashMap<(u64, [u64; 3]), u64>,
++    rounds: u64,
++    wait_rounds: u64,
++    /// Running and ready threads summed over rounds.
++    running_sum: u64,
++    ready_sum: u64,
++    /// Rounds with this many ready threads (the last, that many or more).
++    ready_hist: [u64; 9],
++}
++
++/// Reads `LARP_SAMPLE` and, if set, starts the sampling thread.
++pub fn sample_on_env() {
++    let Ok(text) = std::env::var("LARP_SAMPLE") else {
++        return;
++    };
++    let mut parts = text.split(',').map(|p| p.trim().parse::<f64>().ok());
++    let after = parts.next().flatten().unwrap_or(60.0).max(0.0);
++    let hz = parts.next().flatten().unwrap_or(400.0).clamp(10.0, 2000.0);
++    let window = parts.next().flatten().unwrap_or(30.0).max(5.0);
++    // `LARP_SAMPLE_LINES=1`: only where in larp.exe each thread is, by
++    // instruction, for the lines that take the time (`run_lines`).
++    let lines = std::env::var("LARP_SAMPLE_LINES").is_ok_and(|v| v.trim() == "1");
++    let spawned = std::thread::Builder::new().name("larp-sampler".into()).spawn(move || {
++        std::thread::sleep(Duration::from_secs_f64(after));
++        if lines {
++            run_lines(Duration::from_secs_f64(1.0 / hz), Duration::from_secs_f64(window));
++        } else {
++            run(Duration::from_secs_f64(1.0 / hz), Duration::from_secs_f64(window));
++        }
++    });
++    match spawned {
++        Ok(_) => tracing::info!(after, hz, window, "sampler: started; it reports every window"),
++        Err(e) => tracing::warn!(error = %e, "sampler: could not start"),
++    }
++}
++
++/// The process's threads as the system has them now, into `out`; `buffer`
++/// grows as needed.
++pub(crate) fn snapshot(buffer: &mut Vec<u64>, process: u32, out: &mut Vec<SysThread>) -> bool {
++    out.clear();
++    for _ in 0..4 {
++        let mut needed = 0u32;
++        // SAFETY: writes at most the buffer's length.
++        let status = unsafe {
++            NtQuerySystemInformation(
++                SystemProcessInformation,
++                buffer.as_mut_ptr().cast(),
++                (buffer.len() * 8) as u32,
++                &mut needed,
++            )
++        };
++        if status == 0 {
++            break;
++        }
++        // STATUS_INFO_LENGTH_MISMATCH and kin: grow and ask again.
++        buffer.resize((needed as usize / 8 + 1).max(buffer.len() * 2) + 4096, 0);
++        if buffer.len() > 64 << 20 {
++            return false;
++        }
++    }
++    let bytes = buffer.as_ptr().cast::<u8>();
++    let len = buffer.len() * 8;
++    let mut at = 0usize;
++    loop {
++        if at + PROCESS_SIZE > len {
++            return false;
++        }
++        // SAFETY: inside the buffer, as the system laid it out.
++        let (next, threads, pid) = unsafe {
++            (
++                bytes.add(at).cast::<u32>().read_unaligned(),
++                bytes.add(at + PROCESS_THREADS_AT).cast::<u32>().read_unaligned(),
++                bytes.add(at + PROCESS_ID_AT).cast::<usize>().read_unaligned(),
++            )
++        };
++        if pid == process as usize {
++            for k in 0..threads as usize {
++                let t = at + PROCESS_SIZE + k * size_of::<SysThread>();
++                if t + size_of::<SysThread>() > len {
++                    break;
++                }
++                // SAFETY: as above.
++                out.push(unsafe { bytes.add(t).cast::<SysThread>().read_unaligned() });
++            }
++            return true;
++        }
++        if next == 0 {
++            return false;
++        }
++        at += next as usize;
++    }
++}
++
++#[allow(clippy::too_many_lines)]
++fn run(period: Duration, window: Duration) {
++    // SAFETY: plain queries.
++    let (me, process) = unsafe { (GetCurrentThreadId(), GetCurrentProcessId()) };
++    let mut threads: HashMap<u32, Thread> = HashMap::new();
++    let mut buffer: Vec<u64> = vec![0; 1 << 17];
++    let mut now_threads: Vec<SysThread> = Vec::with_capacity(512);
++    let mut copy = vec![0u8; COPY_BYTES + COPY_SLACK];
++    let mut frames: Vec<u64> = Vec::with_capacity(MAX_FRAMES);
++    let mut starts: Vec<u64> = Vec::with_capacity(MAX_FRAMES);
++    let mut data = Window::default();
++    let mut began = Instant::now();
++    let mut images: Vec<(u64, u64)> = loaded_images();
++    let mut title: Vec<(u64, u64)> = title_images();
++    let mut images_at = Instant::now();
++    let mut next = Instant::now();
++    let mut own = (0i64, 0i64);
++    // larp.exe's range.
++    // SAFETY: our own image's headers (e_lfanew at 0x3C, SizeOfImage at
++    // 0x50 of the NT headers).
++    let ours = unsafe {
++        let base = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) as u64;
++        let nt = base + u64::from((base as *const u8).add(0x3C).cast::<u32>().read_unaligned());
++        (base, base + u64::from((nt as *const u8).add(0x50).cast::<u32>().read_unaligned()))
++    };
++    let is_ours = |f: u64| f >= ours.0 && f < ours.1;
++    symbols_init();
++    loop {
++        if images_at.elapsed() >= Duration::from_secs(2) {
++            images = loaded_images();
++            title = title_images();
++            images_at = Instant::now();
++        }
++        if !snapshot(&mut buffer, process, &mut now_threads) {
++            std::thread::sleep(period);
++            continue;
++        }
++        data.rounds += 1;
++        let wait_round = data.rounds % WAIT_EVERY == 0;
++        if wait_round {
++            data.wait_rounds += 1;
++        }
++        let (mut running, mut ready) = (0u64, 0u64);
++        for st in &now_threads {
++            let id = st.thread as u32;
++            let time = (st.kernel_time + st.user_time, st.context_switches);
++            if id == me {
++                own = (own.0, time.0);
++                if own.0 == 0 {
++                    own.0 = time.0;
++                }
++                continue;
++            }
++            if !threads.contains_key(&id) {
++                // SAFETY: opens a thread of this process.
++                let handle =
++                    unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, id) };
++                if handle.is_null() {
++                    continue;
++                }
++                let mut name = name_of(handle);
++                if name.is_empty() {
++                    name = format!("(start {})", locate(start_of(handle)));
++                }
++                threads.insert(id, Thread { handle, high: stack_base(handle), name, first: time, last: time });
++            }
++            let Some(t) = threads.get_mut(&id) else { continue };
++            t.last = time;
++            let s = data.states.entry(id).or_default();
++            match st.state {
++                RUNNING => {
++                    s.running += 1;
++                    running += 1;
++                }
++                READY | DEFERRED_READY => {
++                    s.ready += 1;
++                    ready += 1;
++                    continue;
++                }
++                WAITING => {
++                    s.waiting += 1;
++                    if !wait_round {
++                        continue;
++                    }
++                }
++                _ => continue,
++            }
++            frames.clear();
++            if !walk(t.handle, t.high, &mut copy, &mut frames, &images) {
++                continue;
++            }
++            starts.clear();
++            for (i, &pc) in frames.iter().enumerate() {
++                let pc = if i == 0 { pc } else { pc.saturating_sub(1) };
++                starts.push(if in_images(&images, pc) { function_start(pc) } else { pc });
++            }
++            if st.state == WAITING {
++                // Where it waits: the first frame outside the system's
++                // libraries, and its caller.
++                let k = starts.iter().position(|&f| !system_code(f)).unwrap_or(0);
++                let site = starts[k];
++                let caller = starts.get(k + 1).copied().unwrap_or(0);
++                *data.waits.entry((site, caller)).or_default() += 1;
++                *data.waits_by_thread.entry((id, site)).or_default() += 1;
++                continue;
++            }
++            // From the root: past the system's start, through the title's
++            // frames, to the first frame outside them.
++            let mut seen_title = false;
++            let mut out = 0u64;
++            for &f in starts.iter().rev() {
++                if in_images(&title, f) {
++                    seen_title = true;
++                } else if seen_title {
++                    out = f;
++                    break;
++                }
++            }
++            if seen_title {
++                *data.out_of_title.entry((id, out)).or_default() += 1;
++            }
++            let leaf = starts[0];
++            if !is_ours(leaf) {
++                let mut above = [0u64; 3];
++                for (slot, &f) in above.iter_mut().zip(starts.iter().filter(|&&f| is_ours(f))) {
++                    *slot = f;
++                }
++                if above[0] != 0 {
++                    *data.under_ours.entry((leaf, above)).or_default() += 1;
++                }
++            }
++            *data.exclusive.entry(leaf).or_default() += 1;
++            *data.by_thread.entry((id, leaf)).or_default() += 1;
++            for (i, &f) in starts.iter().enumerate() {
++                if starts[..i].contains(&f) {
++                    continue;
++                }
++                *data.inclusive.entry(f).or_default() += 1;
++                *data.by_thread_incl.entry((id, f)).or_default() += 1;
++            }
++            for pair in starts.windows(2).take(6) {
++                *data.edges.entry((pair[1], pair[0])).or_default() += 1;
++            }
++        }
++        data.running_sum += running;
++        data.ready_sum += ready;
++        data.ready_hist[(ready as usize).min(8)] += 1;
++        if began.elapsed() >= window {
++            let elapsed = began.elapsed();
++            report(&data, &threads, elapsed, (own.1 - own.0).max(0));
++            // Threads that ended are forgotten; the rest start the next
++            // window from now.
++            let alive: std::collections::HashSet<u32> = now_threads.iter().map(|t| t.thread as u32).collect();
++            threads.retain(|id, t| {
++                let keep = alive.contains(id);
++                if !keep {
++                    // SAFETY: we opened it.
++                    unsafe { CloseHandle(t.handle) };
++                }
++                t.first = t.last;
++                keep
++            });
++            data = Window::default();
++            own = (own.1, own.1);
++            began = Instant::now();
++        }
++        next += period;
++        let now = Instant::now();
++        if next > now {
++            std::thread::sleep(next - now);
++        } else {
++            next = now;
++        }
++    }
++}
++
++/// The lines of larp.exe that take the time: each round, every thread's
++/// instruction pointer alone (suspended only while its control registers
++/// are read), counted by its offset in larp.exe where it lies there. The
++/// report gives the offsets (`rva count`), named offline from larp.pdb:
++/// a function's and its line's, inlined code included.
++fn run_lines(period: Duration, window: Duration) {
++    /// `CONTEXT_CONTROL` (AMD64): Rip, Rsp and the segment registers.
++    const CONTROL: u32 = 0x0010_0001;
++    // SAFETY: plain queries; the image's headers (e_lfanew at 0x3C,
++    // SizeOfImage at 0x50 of the NT headers).
++    let (me, process, base, size) = unsafe {
++        let base = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) as u64;
++        let nt = base + u64::from((base as *const u8).add(0x3C).cast::<u32>().read_unaligned());
++        (GetCurrentThreadId(), GetCurrentProcessId(), base, u64::from((nt as *const u8).add(0x50).cast::<u32>().read_unaligned()))
++    };
++    let mut buffer: Vec<u64> = vec![0; 1 << 17];
++    let mut listed: Vec<SysThread> = Vec::with_capacity(512);
++    let mut handles: HashMap<u32, HANDLE> = HashMap::new();
++    let mut at_rva: HashMap<u32, u64> = HashMap::new();
++    let (mut samples, mut ours, mut rounds) = (0u64, 0u64, 0u64);
++    let mut began = Instant::now();
++    let mut refreshed = Instant::now() - Duration::from_secs(5);
++    let mut next = Instant::now();
++    tracing::info!(base = format_args!("{base:#x}"), "sampler: lines of larp.exe (LARP_SAMPLE_LINES)");
++    loop {
++        if refreshed.elapsed() >= Duration::from_secs(1) && snapshot(&mut buffer, process, &mut listed) {
++            refreshed = Instant::now();
++            let alive: Vec<u32> = listed.iter().map(|t| t.thread as u32).filter(|&id| id != me).collect();
++            handles.retain(|id, h| {
++                let keep = alive.contains(id);
++                if !keep {
++                    // SAFETY: we opened it.
++                    unsafe { CloseHandle(*h) };
++                }
++                keep
++            });
++            for id in alive {
++                if let std::collections::hash_map::Entry::Vacant(v) = handles.entry(id) {
++                    // SAFETY: opens a thread of this process.
++                    let h = unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, 0, id) };
++                    if !h.is_null() {
++                        v.insert(h);
++                    }
++                }
++            }
++        }
++        rounds += 1;
++        for &h in handles.values() {
++            // SAFETY: zeroed is a valid CONTEXT.
++            let mut context = Aligned(unsafe { std::mem::zeroed() });
++            context.0.ContextFlags = CONTROL;
++            // SAFETY: suspends, reads and resumes a thread that is not this
++            // one; nothing allocated or locked meanwhile.
++            let rip = unsafe {
++                if SuspendThread(h) == u32::MAX {
++                    continue;
++                }
++                let ok = GetThreadContext(h, &mut context.0) != 0;
++                ResumeThread(h);
++                if !ok {
++                    continue;
++                }
++                context.0.Rip
++            };
++            samples += 1;
++            if rip >= base && rip < base + size {
++                ours += 1;
++                *at_rva.entry((rip - base) as u32).or_default() += 1;
++            }
++        }
++        if began.elapsed() >= window {
++            let seconds = began.elapsed().as_secs_f64();
++            let rounds_f = rounds.max(1) as f64;
++            let mut top: Vec<(u32, u64)> = at_rva.iter().map(|(&k, &v)| (k, v)).collect();
++            top.sort_by(|a, b| b.1.cmp(&a.1));
++            tracing::info!(
++                "sampler: lines: over {seconds:.1} s, {rounds} rounds ({:.0} a second), {samples} thread samples, {ours} in \
++                 larp.exe ({:.0} ms of a core a second); a sample is {:.3} ms/s",
++                rounds_f / seconds,
++                ours as f64 * 1000.0 / rounds_f,
++                1000.0 / rounds_f
++            );
++            for chunk in top.iter().take(600).collect::<Vec<_>>().chunks(60) {
++                let line: Vec<String> = chunk.iter().map(|&&(rva, n)| format!("{rva:x}:{n}")).collect();
++                tracing::info!("sampler: lines: {}", line.join(" "));
++            }
++            at_rva.clear();
++            (samples, ours, rounds) = (0, 0, 0);
++            began = Instant::now();
++        }
++        next += period;
++        let now = Instant::now();
++        if next > now {
++            std::thread::sleep(next - now);
++        } else {
++            next = now;
++        }
++    }
++}
++
++/// Whether a function lies in the system's libraries that every wait goes
++/// through (ntdll, KernelBase, kernel32, the C runtime's waits).
++fn system_code(f: u64) -> bool {
++    static SYSTEM: std::sync::OnceLock<Vec<(u64, u64)>> = std::sync::OnceLock::new();
++    let ranges = SYSTEM.get_or_init(|| {
++        let mut out = Vec::new();
++        for name in ["ntdll.dll", "kernelbase.dll", "kernel32.dll", "msvcp140.dll", "vcruntime140.dll", "ucrtbase.dll"] {
++            let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
++            // SAFETY: looks up a loaded module by name; no reference taken.
++            let module = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(wide.as_ptr()) };
++            if module.is_null() {
++                continue;
++            }
++            let base = module as u64;
++            // SAFETY: a loaded image's headers: e_lfanew at 0x3C, SizeOfImage
++            // at 0x50 of the NT headers.
++            let size = unsafe {
++                let nt = base + u64::from((base as *const u8).add(0x3C).cast::<u32>().read_unaligned());
++                u64::from((nt as *const u8).add(0x50).cast::<u32>().read_unaligned())
++            };
++            out.push((base, base + size));
++        }
++        out
++    });
++    ranges.iter().any(|&(a, b)| f >= a && f < b)
++}
++
++/// The thread's frames into `frames`: its registers and the top of its
++/// stack copied while it is suspended (nothing allocated or locked
++/// meanwhile), unwound in the copy after.
++fn walk(thread: HANDLE, high: usize, copy: &mut [u8], frames: &mut Vec<u64>, images: &[(u64, u64)]) -> bool {
++    // SAFETY: zeroed is a valid CONTEXT.
++    let mut context = Aligned(unsafe { std::mem::zeroed() });
++    context.0.ContextFlags = CONTEXT_FULL_AMD64;
++    let mut got = None;
++    // SAFETY: suspends, reads and resumes a thread that is not this one.
++    unsafe {
++        if SuspendThread(thread) == u32::MAX {
++            return false;
++        }
++        if GetThreadContext(thread, &mut context.0) != 0 {
++            let rsp = context.0.Rsp as usize;
++            // (Up to the stack's base: past it lies other memory or none.)
++            let want = if high > rsp { (high - rsp).min(COPY_BYTES) } else { 0 };
++            let mut read = 0usize;
++            let ok = want > 0
++                && ReadProcessMemory(GetCurrentProcess(), rsp as *const c_void, copy.as_mut_ptr().cast(), want, &mut read)
++                    != 0;
++            got = Some(if ok { want } else { 0 });
++        }
++        ResumeThread(thread);
++    }
++    let Some(len) = got else { return false };
++    if len == 0 {
++        // Only where it is: its stack could not be read.
++        frames.push(context.0.Rip);
++        return true;
++    }
++    copy[len..len + COPY_SLACK].fill(0);
++    unwind_copy_within(context.0, copy, len, frames, &|pc| in_images(images, pc));
++    !frames.is_empty()
++}
++
++/// The loaded images as sorted (start, end) ranges.
++fn loaded_images() -> Vec<(u64, u64)> {
++    let mut out = Vec::new();
++    // SAFETY: a snapshot of this process's modules.
++    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, 0) };
++    if snapshot == INVALID_HANDLE_VALUE {
++        return out;
++    }
++    // SAFETY: zeroed is a valid MODULEENTRY32W; its size is set before use.
++    let mut entry: MODULEENTRY32W = unsafe { std::mem::zeroed() };
++    entry.dwSize = size_of::<MODULEENTRY32W>() as u32;
++    // SAFETY: `snapshot` is open; `entry` is sized.
++    let mut more = unsafe { Module32FirstW(snapshot, &mut entry) } != 0;
++    while more {
++        let start = entry.modBaseAddr as u64;
++        out.push((start, start + u64::from(entry.modBaseSize)));
++        // SAFETY: as above.
++        more = unsafe { Module32NextW(snapshot, &mut entry) } != 0;
++    }
++    // SAFETY: we opened it.
++    unsafe { CloseHandle(snapshot) };
++    out.sort_unstable();
++    out
++}
++
++/// The title's images (`larp-image-<hash>.dll`) as sorted ranges.
++fn title_images() -> Vec<(u64, u64)> {
++    let mut out = Vec::new();
++    // SAFETY: a snapshot of this process's modules.
++    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, 0) };
++    if snapshot == INVALID_HANDLE_VALUE {
++        return out;
++    }
++    // SAFETY: zeroed is a valid MODULEENTRY32W; its size is set before use.
++    let mut entry: MODULEENTRY32W = unsafe { std::mem::zeroed() };
++    entry.dwSize = size_of::<MODULEENTRY32W>() as u32;
++    // SAFETY: `snapshot` is open; `entry` is sized.
++    let mut more = unsafe { Module32FirstW(snapshot, &mut entry) } != 0;
++    while more {
++        let len = entry.szModule.iter().position(|&c| c == 0).unwrap_or(entry.szModule.len());
++        if String::from_utf16_lossy(&entry.szModule[..len]).starts_with("larp-image-") {
++            let start = entry.modBaseAddr as u64;
++            out.push((start, start + u64::from(entry.modBaseSize)));
++        }
++        // SAFETY: as above.
++        more = unsafe { Module32NextW(snapshot, &mut entry) } != 0;
++    }
++    // SAFETY: we opened it.
++    unsafe { CloseHandle(snapshot) };
++    out.sort_unstable();
++    out
++}
++
++/// Whether `pc` lies in one of `images`.
++fn in_images(images: &[(u64, u64)], pc: u64) -> bool {
++    let i = images.partition_point(|&(start, _)| start <= pc);
++    i > 0 && pc < images[i - 1].1
++}
++
++/// The start of the function `pc` is in, from the unwind tables; `pc`
++/// itself where none covers it. A chained entry (`UNW_FLAG_CHAININFO`) is
++/// a part of a function: its unwind info names the part before, back to
++/// the start.
++fn function_start(pc: u64) -> u64 {
++    let mut image = 0u64;
++    // SAFETY: looks up the function table entry covering `pc`, if any.
++    let mut entry = unsafe { RtlLookupFunctionEntry(pc, &mut image, std::ptr::null_mut()) };
++    if entry.is_null() {
++        return pc;
++    }
++    for _ in 0..8 {
++        // SAFETY: an entry of `image`'s table and its unwind info:
++        // version and flags, prologue size, code count, codes, then the
++        // chained RUNTIME_FUNCTION.
++        unsafe {
++            let info = image as usize + (*entry).Anonymous.UnwindInfoAddress as usize;
++            let (flags, codes) = ((info as *const u8).read() >> 3, (info as *const u8).add(2).read());
++            if flags & 0x4 == 0 {
++                break;
++            }
++            let at = info + 4 + ((usize::from(codes) + 1) & !1) * 2;
++            entry = at as *mut _;
++        }
++    }
++    // SAFETY: as above.
++    image + u64::from(unsafe { (*entry).BeginAddress })
++}
++
++fn symbols_init() {
++    const SYMOPT_UNDNAME: u32 = 0x2;
++    const SYMOPT_DEFERRED_LOADS: u32 = 0x4;
++    const SYMOPT_FAIL_CRITICAL_ERRORS: u32 = 0x200;
++    const SYMOPT_NO_PROMPTS: u32 = 0x80000;
++    // The folder of larp.exe, where larp.pdb lies; no symbol server.
++    let path = std::env::current_exe()
++        .ok()
++        .and_then(|p| p.parent().map(|d| d.to_string_lossy().into_owned()))
++        .unwrap_or_default();
++    let path = std::ffi::CString::new(path).unwrap_or_default();
++    // SAFETY: dbghelp, used by this thread alone.
++    unsafe {
++        SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_FAIL_CRITICAL_ERRORS | SYMOPT_NO_PROMPTS);
++        if SymInitialize(GetCurrentProcess(), path.as_ptr().cast(), 1) == 0 {
++            tracing::info!("sampler: no symbols (dbghelp would not start); functions are named module+rva");
++        }
++    }
++}
++
++/// `name` (from the symbols) or `module+rva` of a function's start.
++fn name(address: u64, names: &mut HashMap<u64, String>) -> String {
++    if let Some(n) = names.get(&address) {
++        return n.clone();
++    }
++    let place = locate(address as usize);
++    #[repr(C)]
++    struct Buffer {
++        info: SYMBOL_INFO,
++        rest: [u8; 512],
++    }
++    // SAFETY: zeroed is valid; the sizes are set as dbghelp asks.
++    let mut buffer: Buffer = unsafe { std::mem::zeroed() };
++    buffer.info.SizeOfStruct = size_of::<SYMBOL_INFO>() as u32;
++    buffer.info.MaxNameLen = 512;
++    let mut displacement = 0u64;
++    // SAFETY: as above.
++    let found = unsafe { SymFromAddr(GetCurrentProcess(), address, &mut displacement, &mut buffer.info) } != 0;
++    let text = if found && buffer.info.NameLen > 0 {
++        let len = (buffer.info.NameLen as usize).min(512);
++        // SAFETY: the name's bytes, `NameLen` of them, start at `Name`.
++        let bytes = unsafe { std::slice::from_raw_parts(buffer.info.Name.as_ptr().cast::<u8>(), len) };
++        let symbol = String::from_utf8_lossy(bytes);
++        let module = place.split('+').next().unwrap_or("");
++        if displacement == 0 { format!("{symbol} [{module}]") } else { format!("{symbol}+{displacement:#x} [{place}]") }
++    } else {
++        place
++    };
++    names.insert(address, text.clone());
++    text
++}
++
++#[allow(clippy::too_many_lines)]
++fn report(data: &Window, threads: &HashMap<u32, Thread>, elapsed: Duration, own: i64) {
++    let seconds = elapsed.as_secs_f64().max(1e-3);
++    let rounds = data.rounds.max(1) as f64;
++    // A running sample as ms of a core a second.
++    let ms = |n: u64| n as f64 * 1000.0 / rounds;
++    let mut names: HashMap<u64, String> = HashMap::new();
++    let thread_name = |id: u32| threads.get(&id).map_or_else(|| format!("(ended {id})"), |t| t.name.clone());
++    // CPU time and switches of each thread over the window, from the system.
++    let used = |t: &Thread| ((t.last.0 - t.first.0).max(0) as f64 / 1e4 / seconds, f64::from(t.last.1.wrapping_sub(t.first.1)) / seconds);
++    let all: f64 = threads.values().map(|t| used(t).0).sum();
++    let switches: f64 = threads.values().map(|t| used(t).1).sum();
++    let hist: Vec<String> = data.ready_hist.iter().map(|&n| format!("{:.0}", n as f64 * 100.0 / rounds)).collect();
++    tracing::info!(
++        "sampler: over {seconds:.1} s, {} rounds: the process used {all:.0} ms of a core a second ({:.2} cores), {:.0} \
++         thread switches a second; threads running {:.2} and ready (could run, waiting for a processor) {:.2} on \
++         average; % of rounds with 0,1,..,8+ threads ready: {}; the sampler itself {:.1} ms/s",
++        data.rounds,
++        all / 1000.0,
++        switches,
++        data.running_sum as f64 / rounds,
++        data.ready_sum as f64 / rounds,
++        hist.join(" "),
++        own as f64 / 1e4 / seconds
++    );
++    let mut by_cpu: Vec<(u32, f64)> = threads.iter().map(|(&id, t)| (id, used(t).0)).collect();
++    by_cpu.sort_by(|a, b| b.1.total_cmp(&a.1));
++    let line: Vec<String> = by_cpu
++        .iter()
++        .take(45)
++        .map(|&(id, cpu)| {
++            let s = data.states.get(&id).copied().unwrap_or_default();
++            let sw = threads.get(&id).map_or(0.0, |t| used(t).1);
++            format!(
++                "{} {id}: {cpu:.0} ms/s, run {:.0}% ready {:.0}%, {sw:.0} sw/s",
++                thread_name(id),
++                s.running as f64 * 100.0 / rounds,
++                s.ready as f64 * 100.0 / rounds
++            )
++        })
++        .collect();
++    tracing::info!("sampler: threads (cpu ms/s, % of rounds running and ready, switches/s): {}", line.join("; "));
++    let sorted = |map: &HashMap<u64, u64>| {
++        let mut v: Vec<(u64, u64)> = map.iter().map(|(&k, &v)| (k, v)).collect();
++        v.sort_by(|a, b| b.1.cmp(&a.1));
++        v
++    };
++    let exclusive = sorted(&data.exclusive);
++    for (i, &(f, c)) in exclusive.iter().take(TOP).enumerate() {
++        tracing::info!("sampler: exclusive #{:<2} {:7.1} ms/s  {}", i + 1, ms(c), name(f, &mut names));
++    }
++    let inclusive = sorted(&data.inclusive);
++    for (i, &(f, c)) in inclusive.iter().take(TOP).enumerate() {
++        tracing::info!("sampler: inclusive #{:<2} {:7.1} ms/s  {}", i + 1, ms(c), name(f, &mut names));
++    }
++    for &(id, cpu) in by_cpu.iter().take(TOP_THREADS) {
++        let mut mine: Vec<(u64, u64)> =
++            data.by_thread.iter().filter(|((t, _), _)| *t == id).map(|(&(_, f), &v)| (f, v)).collect();
++        mine.sort_by(|a, b| b.1.cmp(&a.1));
++        let ex: Vec<String> =
++            mine.iter().take(TOP_PER_THREAD).map(|&(f, v)| format!("{:.1} {}", ms(v), name(f, &mut names))).collect();
++        let mut incl: Vec<(u64, u64)> =
++            data.by_thread_incl.iter().filter(|((t, _), _)| *t == id).map(|(&(_, f), &v)| (f, v)).collect();
++        incl.sort_by(|a, b| b.1.cmp(&a.1));
++        let inc: Vec<String> =
++            incl.iter().take(TOP_PER_THREAD).map(|&(f, v)| format!("{:.1} {}", ms(v), name(f, &mut names))).collect();
++        let mut waits: Vec<(u64, u64)> =
++            data.waits_by_thread.iter().filter(|((t, _), _)| *t == id).map(|(&(_, f), &v)| (f, v)).collect();
++        waits.sort_by(|a, b| b.1.cmp(&a.1));
++        let wr = data.wait_rounds.max(1) as f64;
++        let wt: Vec<String> = waits
++            .iter()
++            .take(4)
++            .map(|&(f, v)| format!("{:.0}% {}", v as f64 * 100.0 / wr, name(f, &mut names)))
++            .collect();
++        tracing::info!(
++            "sampler: thread {} {id} ({cpu:.0} ms/s): exclusive: {} || inclusive: {} || waits in: {}",
++            thread_name(id),
++            ex.join("; "),
++            inc.join("; "),
++            wt.join("; ")
++        );
++        // Its time outside the title's code, by the call it made out.
++        let mut outs: Vec<(u64, u64)> =
++            data.out_of_title.iter().filter(|((t, _), _)| *t == id).map(|(&(_, f), &v)| (f, v)).collect();
++        let all: u64 = outs.iter().map(|&(_, v)| v).sum();
++        if all > 0 {
++            let inside = outs.iter().find(|&&(f, _)| f == 0).map_or(0, |&(_, v)| v);
++            outs.retain(|&(f, _)| f != 0);
++            outs.sort_by(|a, b| b.1.cmp(&a.1));
++            let calls: Vec<String> =
++                outs.iter().take(16).map(|&(f, v)| format!("{:.1} {}", ms(v), name(f, &mut names))).collect();
++            tracing::info!(
++                "sampler: thread {id} out of the title's code: {:.1} of {:.1} ms/s ({:.0}%), by the call out: {}",
++                ms(all - inside),
++                ms(all),
++                (all - inside) as f64 * 100.0 / all as f64,
++                calls.join("; ")
++            );
++        }
++    }
++    for &(f, _) in exclusive.iter().take(20) {
++        let mut callers: Vec<(u64, u64)> =
++            data.edges.iter().filter(|((_, callee), _)| *callee == f).map(|(&(caller, _), &v)| (caller, v)).collect();
++        callers.sort_by(|a, b| b.1.cmp(&a.1));
++        let line: Vec<String> =
++            callers.iter().take(6).map(|&(c, v)| format!("{:.1} {}", ms(v), name(c, &mut names))).collect();
++        tracing::info!("sampler: callers of {}: {}", name(f, &mut names), line.join("; "));
++    }
++    // Time in the system's libraries and the driver under larp.exe's code:
++    // by the leaf and the first of our frames above it that is not the
++    // standard library's (a lock, an allocation, a call into the driver).
++    {
++        let mut by: HashMap<(String, String), u64> = HashMap::new();
++        for (&(leaf, above), &v) in &data.under_ours {
++            let named: Vec<String> = above.iter().filter(|&&f| f != 0).map(|&f| name(f, &mut names)).collect();
++            let caller = named
++                .iter()
++                .find(|n| !(n.starts_with("std::") || n.starts_with("core::") || n.starts_with("alloc::") || n.starts_with("hashbrown::")))
++                .or(named.first())
++                .cloned()
++                .unwrap_or_default();
++            *by.entry((name(leaf, &mut names), caller)).or_default() += v;
++        }
++        let mut by: Vec<((String, String), u64)> = by.into_iter().collect();
++        by.sort_by(|a, b| b.1.cmp(&a.1));
++        let total: u64 = by.iter().map(|(_, v)| v).sum();
++        let line: Vec<String> = by.iter().take(40).map(|((leaf, caller), v)| format!("{:.1} {leaf} <- {caller}", ms(*v))).collect();
++        tracing::info!("sampler: under larp.exe in other code: {:.1} ms/s: {}", ms(total), line.join("; "));
++    }
++    // Where threads wait: as threads waiting there on average.
++    let mut waits: Vec<((u64, u64), u64)> = data.waits.iter().map(|(&k, &v)| (k, v)).collect();
++    waits.sort_by(|a, b| b.1.cmp(&a.1));
++    let wr = data.wait_rounds.max(1) as f64;
++    for (i, &((site, caller), n)) in waits.iter().take(30).enumerate() {
++        tracing::info!(
++            "sampler: wait #{:<2} {:5.2} threads  {}  (from {})",
++            i + 1,
++            n as f64 / wr,
++            name(site, &mut names),
++            if caller == 0 { "-".to_owned() } else { name(caller, &mut names) }
++        );
++    }
++}
++
++/// `THREAD_BASIC_INFORMATION` (ntddk).
++#[repr(C)]
++struct BasicInfo {
++    exit_status: i32,
++    teb: *const usize,
++    client_id: [usize; 2],
++    affinity: usize,
++    priority: i32,
++    base_priority: i32,
++}
++
++/// The thread's stack base, from its TEB (`NT_TIB.StackBase` at +8); 0
++/// where it cannot be had.
++fn stack_base(thread: HANDLE) -> usize {
++    let mut info =
++        BasicInfo { exit_status: 0, teb: std::ptr::null(), client_id: [0; 2], affinity: 0, priority: 0, base_priority: 0 };
++    // SAFETY: writes `info`, whose layout and size are the system's.
++    let status = unsafe {
++        NtQueryInformationThread(
++            thread,
++            ThreadBasicInformation,
++            (&raw mut info).cast(),
++            size_of::<BasicInfo>() as u32,
++            std::ptr::null_mut(),
++        )
++    };
++    if status != 0 || info.teb.is_null() {
++        return 0;
++    }
++    // SAFETY: the TEB of a live thread of this process.
++    unsafe { info.teb.add(1).read() }
++}
++
++fn start_of(thread: HANDLE) -> usize {
++    let mut start = 0usize;
++    // SAFETY: writes one pointer-sized start address.
++    unsafe {
++        NtQueryInformationThread(
++            thread,
++            ThreadQuerySetWin32StartAddress,
++            (&raw mut start).cast(),
++            size_of::<usize>() as u32,
++            std::ptr::null_mut(),
++        )
++    };
++    start
++}
++
++fn name_of(thread: HANDLE) -> String {
++    let mut name = std::ptr::null_mut();
++    // SAFETY: the system allocates the string; we free it with LocalFree.
++    unsafe {
++        if GetThreadDescription(thread, &mut name) < 0 || name.is_null() {
++            return String::new();
++        }
++        let len = (0..).take_while(|&i| *name.add(i) != 0).count();
++        let text = String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
++        LocalFree(name.cast::<c_void>());
++        text
++    }
++}
